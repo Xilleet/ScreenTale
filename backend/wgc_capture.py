@@ -46,6 +46,10 @@ class _FrameMailbox:
             self._width = width
             self._height = height
 
+    def has_frame(self) -> bool:
+        with self._lock:
+            return self._frame is not None
+
     def acquire(self):
         """Get latest frame (called from OCR worker thread).
 
@@ -122,7 +126,7 @@ class WgcWindowCapture:
 
     def has_frame(self) -> bool:
         """True, если в mailbox есть хотя бы один кадр."""
-        return self._mailbox.acquire() is not None
+        return self._mailbox.has_frame()
 
     def get_full_frame(self) -> Image.Image | None:
         """Весь кадр окна как PIL Image (RGB). None если кадра ещё нет."""

@@ -13,6 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from tqdm import tqdm as tqdm_base
 
 from backend.config import get_data_dir
+from backend.downloader import SpeedMeter
 from backend.languages import get_google_code, get_nllb_code
 
 ENGINE_GOOGLE = "google"
@@ -264,9 +265,6 @@ def is_network_error(text: str) -> bool:
     return any(m in t for m in markers)
 
 
-# backend/translators.py -> функция translate_online
-
-
 def translate_online(
     engine: str,
     text: str,
@@ -344,8 +342,6 @@ class _OpusTranslator:
         out = self.model.generate(**inputs, max_length=512)
         return self.tokenizer.batch_decode(out, skip_special_tokens=True)[0]
 
-    # backend/translators.py -> класс _OpusTranslator
-
     def translate(self, text: str, src_lang: str = "en", dst_lang: str = "ru") -> str:
         import html
 
@@ -359,9 +355,6 @@ class _OpusTranslator:
             return html.unescape(self._translate_single(sentences[0]))
         results = [self._translate_single(s) for s in sentences]
         return html.unescape(" ".join(results))
-
-
-# backend/translators.py -> класс _NllbTranslator
 
 
 class _NllbTranslator(_OpusTranslator):
@@ -409,12 +402,9 @@ class _DownloadTracker:
         self._on_update = on_update
         self._done = 0
         self._files = {}  # id(tqdm) -> [имя, total, n]
-        self._last_time = time.monotonic()
-        self._last_bytes = 0
-        self._smoothed_speed = 0.0
+        self._meter = SpeedMeter(interval_sec=0.2)
 
     def _report(self):
-        now = time.monotonic()
         total = self._done + sum(f[1] for f in self._files.values())
         cur = self._done + sum(f[2] for f in self._files.values())
 
@@ -422,20 +412,9 @@ class _DownloadTracker:
         raw_name = list(self._files.values())[-1][0] if self._files else ""
         name = _clean_download_name(raw_name)
 
-        # Замер скорости каждые 200 мс со сглаживанием
-        dt = now - self._last_time
-        if dt >= 0.2:
-            delta_b = cur - self._last_bytes
-            if delta_b >= 0 and dt > 0:
-                inst_speed = delta_b / dt
-                if self._smoothed_speed <= 0.0:
-                    self._smoothed_speed = inst_speed
-                else:
-                    self._smoothed_speed = 0.7 * self._smoothed_speed + 0.3 * inst_speed
-            self._last_time = now
-            self._last_bytes = cur
-
-        speed_str = format_speed(self._smoothed_speed)
+        self._meter.update(cur)
+        speed_bps = self._meter.speed_bps
+        speed_str = format_speed(speed_bps)
 
         if total <= 0:
             self._on_update(-1, f"Скачивание {name}")
@@ -447,7 +426,7 @@ class _DownloadTracker:
         if (
             total > 50 * 1024 * 1024
             and cur < 2 * 1024 * 1024
-            and self._smoothed_speed < 300 * 1024
+            and speed_bps < 300 * 1024
         ):
             self._on_update(0, f"Выделение места на диске ({format_size(total)})…")
             return
@@ -607,9 +586,7 @@ class ModelManager(QThread):
         gc.collect()
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
-
-        # Безопасная очистка кэша без жесткого импорта
-        if "torch" in sys.modules:
+        elif "torch" in sys.modules:
             import torch
 
             if torch.cuda.is_available():

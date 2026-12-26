@@ -22,6 +22,9 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
+from backend.logging_setup import vlog
+from frontend.widgets import HTTRANSPARENT, is_win32_nchittest
+
 
 @dataclass
 class InPlaceBlock:
@@ -390,7 +393,7 @@ class InPlaceCanvas(QWidget):
         # Защита от спама (срабатывает ровно один раз на нажатие, пока не отпустишь)
         if is_m_down and not self._was_m_down:
             pos = QCursor.pos()
-            print(f"[inplace] Сработал СКМ (Колесико) в точке ({pos.x()}, {pos.y()})")
+            vlog(f"[inplace] Сработал СКМ (Колесико) в точке ({pos.x()}, {pos.y()})")
             self.point_translate_requested.emit(pos)
 
         self._was_m_down = is_m_down
@@ -507,7 +510,7 @@ class InPlaceCanvas(QWidget):
         self._present_blocks(blocks)
 
     def _present_blocks(self, new_blocks: list[InPlaceBlock]):
-        print(f"[inplace] Отрисовано независимых плашек: {len(new_blocks)}")
+        vlog(f"[inplace] Отрисовано независимых плашек: {len(new_blocks)}")
         self.active_blocks = new_blocks
 
         self.setWindowOpacity(0.0)
@@ -719,10 +722,8 @@ class InPlaceCanvas(QWidget):
 
     def nativeEvent(self, eventType, message):
         """Сквозной клик (HTTRANSPARENT)."""
-        if eventType == b"windows_generic_MSG" and sys.platform == "win32":
-            msg = wintypes.MSG.from_address(int(message))
-            if msg.message == 0x0084:  # WM_NCHITTEST
-                return True, -1
+        if is_win32_nchittest(eventType, message):
+            return True, HTTRANSPARENT
         return super().nativeEvent(eventType, message)
 
     def fade_out_and_clear(self):

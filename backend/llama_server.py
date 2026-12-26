@@ -11,14 +11,14 @@ import os
 import socket
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QThread, Signal
 
 from backend.config import get_data_dir
+from backend.downloader import DownloadCancelled, download_file
 from backend.languages import build_llm_system_prompt
 from backend.runtime_manager import get_server_exe
 
@@ -54,13 +54,6 @@ GGUF_CATALOG = [
         "desc": "Специализированный ИИ для перевода японских визуальных новелл и манги. Идеальная передача аниме-суффиксов и идиом.",
     },
 ]
-
-SYSTEM_PROMPT = (
-    "You are a professional game localization translator. "
-    "Translate the given text into natural, fluent Russian. "
-    "Fix minor OCR glitches silently. Keep the character's tone and emotions. "
-    "Output ONLY the translation, without notes or quotes."
-)
 
 _CREATE_NO_WINDOW = 0x08000000
 _job = None  # Job Object с KILL_ON_JOB_CLOSE: сервер не переживёт приложение
@@ -218,103 +211,61 @@ def _assign_to_kill_job(proc) -> bool:
 # ============================================================
 # Фоновый загрузчик одного .gguf файла с HuggingFace
 # ============================================================
-class GgufDownloadWorker(QObject):
+class GgufDownloadWorker(QThread):
     progress = Signal(int, str)  # percent (-1 = indeterminate), status_text
-    finished = Signal(str)  # filename
+    download_finished = Signal(str)  # filename
     failed = Signal(str, str)  # filename, error
 
     def __init__(self, item: dict):
         super().__init__()
         self.item = item
-        self._stop_flag = False
-
-    def start_download(self):
-        t = threading.Thread(target=self._run, daemon=True)
-        t.start()
 
     def cancel(self):
-        self._stop_flag = True
+        self.requestInterruption()
 
-    def _run(self):
+    def run(self):
         url = self.item.get("url", "")
         filename = self.item.get("filename", "model.gguf")
+        title = self.item.get("title", filename)
         target_path = os.path.join(get_models_dir(), filename)
-        part_path = target_path + ".part"
 
         if not url:
             self.failed.emit(filename, "Не указан URL модели")
             return
 
+        def _on_progress(downloaded: int, total_size: int, speed_bps: float) -> None:
+            speed_mb = speed_bps / (1024 * 1024)
+            cur_gb = downloaded / (1024 * 1024 * 1024)
+            if total_size > 0:
+                tot_gb = total_size / (1024 * 1024 * 1024)
+                pct = min(int(downloaded * 100 / total_size), 99)
+                self.progress.emit(
+                    pct,
+                    f"Скачивание {title}: {cur_gb:.1f} / {tot_gb:.1f} ГБ ({pct}%) · {speed_mb:.1f} МБ/с",
+                )
+            else:
+                self.progress.emit(
+                    -1,
+                    f"Скачивание {title}: {cur_gb:.1f} ГБ · {speed_mb:.1f} МБ/с",
+                )
+
         try:
-            self.progress.emit(0, f"Подключение: {self.item.get('title', filename)}…")
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "ScreenTale-Downloader"}
+            self.progress.emit(0, f"Подключение: {title}…")
+            download_file(
+                url,
+                target_path,
+                user_agent="ScreenTale-Downloader",
+                timeout=30,
+                chunk_size=256 * 1024,
+                should_stop=self.isInterruptionRequested,
+                on_progress=_on_progress,
+                atomic_part=True,
             )
-
-            with (
-                urllib.request.urlopen(req, timeout=30) as resp,
-                open(part_path, "wb") as out,
-            ):
-                total_size = int(resp.headers.get("Content-Length", 0))
-                downloaded = 0
-                block_size = 1024 * 256  # 256 KB
-                last_time = time.monotonic()
-                last_bytes = 0
-                smoothed_speed = 0.0
-
-                while not self._stop_flag:
-                    chunk = resp.read(block_size)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    downloaded += len(chunk)
-
-                    now = time.monotonic()
-                    dt = now - last_time
-                    if dt >= 0.25:
-                        inst_speed = (downloaded - last_bytes) / dt
-                        smoothed_speed = (
-                            0.7 * smoothed_speed + 0.3 * inst_speed
-                            if smoothed_speed > 0
-                            else inst_speed
-                        )
-                        last_time = now
-                        last_bytes = downloaded
-
-                        speed_mb = smoothed_speed / (1024 * 1024)
-                        cur_gb = downloaded / (1024 * 1024 * 1024)
-                        tot_gb = total_size / (1024 * 1024 * 1024)
-
-                        if total_size > 0:
-                            pct = min(int(downloaded * 100 / total_size), 99)
-                            self.progress.emit(
-                                pct,
-                                f"Скачивание {self.item['title']}: {cur_gb:.1f} / {tot_gb:.1f} ГБ ({pct}%) · {speed_mb:.1f} МБ/с",
-                            )
-                        else:
-                            self.progress.emit(
-                                -1,
-                                f"Скачивание {self.item['title']}: {cur_gb:.1f} ГБ · {speed_mb:.1f} МБ/с",
-                            )
-
-            if self._stop_flag:
-                if os.path.exists(part_path):
-                    os.remove(part_path)
-                return
-
-            if os.path.exists(target_path):
-                os.remove(target_path)
-            os.rename(part_path, target_path)
-
-            self.progress.emit(100, f"Готово: {self.item['title']}")
-            self.finished.emit(filename)
-
+            self.progress.emit(100, f"Готово: {title}")
+            self.download_finished.emit(filename)
+        except DownloadCancelled:
+            return
         except Exception as e:
-            if os.path.exists(part_path):
-                try:
-                    os.remove(part_path)
-                except OSError:
-                    pass
             self.failed.emit(filename, str(e))
 
 
@@ -391,8 +342,6 @@ class LlamaServerTranslator:
             "--port",
             str(self._port),
         ]
-
-    # backend/llama_server.py -> класс LlamaServerTranslator
 
     def start(self, timeout: float = 180.0) -> None:
         model = resolve_model_path(self._model_filename)

@@ -12,6 +12,7 @@ import urllib.request
 from PySide6.QtCore import QRunnable, QThread, Signal
 
 from backend.config import APP_VERSION, get_app_dir, get_data_dir
+from backend.downloader import DownloadCancelled, download_file
 
 MANIFEST_URL = (
     "https://github.com/Xilleet/ScreenTale/releases/latest/download/manifest.json"
@@ -154,7 +155,7 @@ class UpdateDownloadWorker(QThread):
     """
 
     progress = Signal(int, str)  # percent, label
-    finished = Signal()
+    download_finished = Signal()
     failed = Signal(str)
 
     def __init__(self, manifest_data: dict):
@@ -176,35 +177,30 @@ class UpdateDownloadWorker(QThread):
 
             self.progress.emit(0, "Подключение к репозиторию…")
 
-            # Скачиваем с отслеживанием прогресса через urllib
-            req = urllib.request.Request(
-                download_url, headers={"User-Agent": "ScreenTale-App"}
+            def _on_progress(
+                downloaded: int, total_size: int, _speed_bps: float
+            ) -> None:
+                mb_cur = downloaded / (1024 * 1024)
+                if total_size > 0:
+                    pct = min(int(downloaded * 100 / total_size), 99)
+                    mb_tot = total_size / (1024 * 1024)
+                    self.progress.emit(
+                        pct,
+                        f"Скачивание: {mb_cur:.1f} / {mb_tot:.1f} МБ ({pct}%)",
+                    )
+                else:
+                    self.progress.emit(-1, f"Скачивание: {mb_cur:.1f} МБ…")
+
+            download_file(
+                download_url,
+                zip_path,
+                user_agent="ScreenTale-App",
+                timeout=60,
+                chunk_size=65536,
+                should_stop=self.isInterruptionRequested,
+                on_progress=_on_progress,
+                atomic_part=True,
             )
-
-            with urllib.request.urlopen(req, timeout=60) as response:
-                total_size = int(response.headers.get("Content-Length", 0))
-                block_size = 65536
-                downloaded = 0
-
-                with open(zip_path, "wb") as out_f:
-                    while True:
-                        buffer = response.read(block_size)
-                        if not buffer:
-                            break
-                        downloaded += len(buffer)
-                        out_f.write(buffer)
-
-                        if total_size > 0:
-                            pct = int(downloaded * 100 / total_size)
-                            mb_cur = downloaded / (1024 * 1024)
-                            mb_tot = total_size / (1024 * 1024)
-                            self.progress.emit(
-                                pct,
-                                f"Скачивание: {mb_cur:.1f} / {mb_tot:.1f} МБ ({pct}%)",
-                            )
-                        else:
-                            mb_cur = downloaded / (1024 * 1024)
-                            self.progress.emit(-1, f"Скачивание: {mb_cur:.1f} МБ…")
 
             self.progress.emit(100, "Проверка контрольной суммы (SHA-256)…")
 
@@ -263,6 +259,8 @@ exit
                 close_fds=True,
             )
 
-            self.finished.emit()
+            self.download_finished.emit()
+        except DownloadCancelled:
+            return
         except Exception as e:
             self.failed.emit(str(e))

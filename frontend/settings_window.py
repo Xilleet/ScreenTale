@@ -560,13 +560,6 @@ class SettingsWindow(QWidget):
         v.addWidget(btn_exit)
         return frame
 
-    def _open_windows_language_settings(self):
-        """Открывает окно 'Язык и регион' в параметрах Windows 10/11."""
-        try:
-            os.startfile("ms-settings:regionlanguage")
-        except Exception as e:
-            self.toast.show_toast(f"Не удалось открыть параметры: {e}")
-
     def _copy_powershell_ocr_cmd(self):
         """Копирует команду в буфер обмена."""
         cmd = self._get_current_ocr_cmd()

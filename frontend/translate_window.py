@@ -3,7 +3,6 @@
 import os
 import re
 import sys
-from ctypes import wintypes
 
 from PIL import ImageGrab
 from PySide6.QtCore import (
@@ -41,7 +40,7 @@ from PySide6.QtWidgets import (
 
 from backend.config import get_app_dir
 from backend.languages import format_pair_badge, format_pair_menu_item
-from frontend.widgets import StatusPill
+from frontend.widgets import HTTRANSPARENT, StatusPill, is_win32_nchittest
 
 SHADOW_MARGIN = 10
 TOOLBAR_GAP = 6  # зазор между тулбаром и стеклянной рамкой
@@ -73,6 +72,19 @@ def _get_rect_scale(rect: QRect) -> float:
     except Exception:
         pass
     return 1.0
+
+
+def _clamp_pos_to_screen(
+    pos: QPoint, width: int, height: int, margin: int = 1
+) -> QPoint:
+    screen = QApplication.primaryScreen()
+    if not screen:
+        return pos
+
+    v_geo = screen.virtualGeometry()
+    clamped_x = max(v_geo.left(), min(pos.x(), v_geo.right() - width + margin))
+    clamped_y = max(v_geo.top(), min(pos.y(), v_geo.bottom() - height + margin))
+    return QPoint(clamped_x, clamped_y)
 
 
 class _AdaptSampleTask(QRunnable):
@@ -258,10 +270,6 @@ class FloatingToolbar(QFrame):
     # Если понадобится следить за docking-state для persistence — вернуть сигнал
     # вместе с подключением в AppController.
 
-    BG_COLOR = QColor("#1e1b18")
-    BORDER_COLOR = QColor("#e08e45")
-    RADIUS = 9
-
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -290,12 +298,7 @@ class FloatingToolbar(QFrame):
         self.setAutoFillBackground(False)
 
         self.setStyleSheet("""
-            QFrame#FloatingToolbar {
-                background-color: #1e1b18;
-                border: 1px solid rgba(255, 255, 255, 0.22);
-                border-radius: 9px;
-            }
-            QPushButton#ToolbarBtn {
+            QPushButton#ToolbarBtn 
                 background: transparent;
                 border: none;
                 border-radius: 6px;
@@ -439,18 +442,7 @@ class FloatingToolbar(QFrame):
         self.btn_ghost.style().polish(self.btn_ghost)
 
     def clamp_to_screen(self, pos: QPoint) -> QPoint:
-        screen = QApplication.primaryScreen()
-        if not screen:
-            return pos
-
-        v_geo = screen.virtualGeometry()
-        w = self.width()
-        h = self.height()
-
-        clamped_x = max(v_geo.left(), min(pos.x(), v_geo.right() - w + 1))
-        clamped_y = max(v_geo.top(), min(pos.y(), v_geo.bottom() - h + 1))
-
-        return QPoint(clamped_x, clamped_y)
+        return _clamp_pos_to_screen(pos, self.width(), self.height(), margin=1)
 
     def _get_dock_anchor_pos(self, anchor: str) -> QPoint:
         if not self.target_window:
@@ -896,18 +888,9 @@ class TranslateWindow(QWidget):
         self.status_pill.raise_()
 
     def clamp_to_screen(self, pos: QPoint) -> QPoint:
-        screen = QApplication.primaryScreen()
-        if not screen:
-            return pos
-
-        v_geo = screen.virtualGeometry()
-        w = self.width()
-        h = self.height()
-
-        clamped_x = max(v_geo.left(), min(pos.x(), v_geo.right() - w + SHADOW_MARGIN))
-        clamped_y = max(v_geo.top(), min(pos.y(), v_geo.bottom() - h + SHADOW_MARGIN))
-
-        return QPoint(clamped_x, clamped_y)
+        return _clamp_pos_to_screen(
+            pos, self.width(), self.height(), margin=SHADOW_MARGIN
+        )
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -954,8 +937,6 @@ class TranslateWindow(QWidget):
             self.update_text_opacity(float(value))
         elif key == "adaptive_opacity":
             self._set_adaptive_enabled(bool(value))
-
-    # frontend/translate_window.py -> класс TranslateWindow
 
     def update_font_size(self, size):
         self._font_size = int(size)
@@ -1198,14 +1179,10 @@ class TranslateWindow(QWidget):
         return self._ghost_mode
 
     def nativeEvent(self, eventType, message):
-        if (
-            eventType == b"windows_generic_MSG"
-            and getattr(self, "_ghost_mode", False)
-            and sys.platform == "win32"
+        if getattr(self, "_ghost_mode", False) and is_win32_nchittest(
+            eventType, message
         ):
-            msg = wintypes.MSG.from_address(int(message))
-            if msg.message == 0x0084:
-                return True, -1
+            return True, HTTRANSPARENT
         return super().nativeEvent(eventType, message)
 
     def set_forbidden_rect(self, rect):

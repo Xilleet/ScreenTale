@@ -4,14 +4,13 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
-import urllib.request
 import zipfile
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QThread, Signal
 
 from backend.config import get_app_dir, get_data_dir
+from backend.downloader import DownloadCancelled, download_file
 
 # Фиксированный проверенный тег llama.cpp на GitHub
 LLAMA_PINNED_TAG = "b11224"
@@ -59,9 +58,6 @@ def get_llama_dir() -> str:
 
 def get_server_exe() -> str:
     return os.path.join(get_llama_dir(), "llama-server.exe")
-
-
-# backend/runtime_manager.py -> функция get_installed_backend
 
 
 def get_installed_backend() -> str | None:
@@ -125,9 +121,8 @@ def detect_best_backend() -> str:
     try:
         import ctypes
 
-        vulkan = ctypes.WinDLL("vulkan-1.dll")
-        if vulkan:
-            return "vulkan"
+        ctypes.WinDLL("vulkan-1.dll")
+        return "vulkan"
     except Exception:
         pass
 
@@ -332,9 +327,8 @@ def is_backend_supported(backend_id: str) -> tuple[bool, str]:
         try:
             import ctypes
 
-            vulkan = ctypes.WinDLL("vulkan-1.dll")
-            if vulkan:
-                return True, ""
+            ctypes.WinDLL("vulkan-1.dll")
+            return True, ""
         except Exception:
             pass
         return False, "Нет драйвера Vulkan"
@@ -345,24 +339,19 @@ def is_backend_supported(backend_id: str) -> tuple[bool, str]:
 # ============================================================
 # Фоновый воркер загрузки и распаковки рантайма
 # ============================================================
-class RuntimeDownloadWorker(QObject):
+class RuntimeDownloadWorker(QThread):
     progress = Signal(int, str)  # percent, label
-    finished = Signal(str)  # backend_id
+    download_finished = Signal(str)  # backend_id
     failed = Signal(str, str)  # backend_id, error_message
 
     def __init__(self, backend_id: str):
         super().__init__()
         self.backend_id = backend_id
-        self._stop_flag = False
-
-    def start_download(self):
-        t = threading.Thread(target=self._run, daemon=True)
-        t.start()
 
     def cancel(self):
-        self._stop_flag = True
+        self.requestInterruption()
 
-    def _run(self):
+    def run(self):
         config = BACKENDS_CONFIG.get(self.backend_id)
         if not config:
             self.failed.emit(self.backend_id, f"Неизвестный бэкенд: {self.backend_id}")
@@ -384,7 +373,7 @@ class RuntimeDownloadWorker(QObject):
 
         try:
             for idx, filename in enumerate(files):
-                if self._stop_flag:
+                if self.isInterruptionRequested():
                     return
 
                 url = f"{GITHUB_RELEASE_URL}{filename}"
@@ -393,43 +382,34 @@ class RuntimeDownloadWorker(QObject):
                 step_label = f"[{idx + 1}/{total_files}]" if total_files > 1 else ""
                 self.progress.emit(0, f"Подключение {step_label}: {filename}…")
 
-                # Скачиваем файл
-                req = urllib.request.Request(
-                    url, headers={"User-Agent": "ScreenTale-RuntimeManager"}
+                def _on_progress(
+                    downloaded: int, total_size: int, _speed_bps: float, step=step_label
+                ) -> None:
+                    if total_size > 0:
+                        pct = min(int(downloaded * 100 / total_size), 99)
+                        mb_cur = downloaded / (1024 * 1024)
+                        mb_tot = total_size / (1024 * 1024)
+                        self.progress.emit(
+                            pct,
+                            f"Скачивание {step}: {mb_cur:.1f} / {mb_tot:.1f} МБ",
+                        )
+
+                download_file(
+                    url,
+                    zip_path,
+                    user_agent="ScreenTale-RuntimeManager",
+                    timeout=30,
+                    chunk_size=256 * 1024,
+                    should_stop=self.isInterruptionRequested,
+                    on_progress=_on_progress,
+                    atomic_part=False,
                 )
-                with (
-                    urllib.request.urlopen(req, timeout=30) as resp,
-                    open(zip_path, "wb") as out,
-                ):
-                    total_size = int(resp.headers.get("Content-Length", 0))
-                    downloaded = 0
-                    block_size = 1024 * 256  # 256 KB
-
-                    while not self._stop_flag:
-                        chunk = resp.read(block_size)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        downloaded += len(chunk)
-
-                        if total_size > 0:
-                            pct = min(int(downloaded * 100 / total_size), 99)
-                            mb_cur = downloaded / (1024 * 1024)
-                            mb_tot = total_size / (1024 * 1024)
-                            self.progress.emit(
-                                pct,
-                                f"Скачивание {step_label}: {mb_cur:.1f} / {mb_tot:.1f} МБ",
-                            )
-
-                if self._stop_flag:
-                    return
 
                 # Распаковываем поверх в папку llama/
                 self.progress.emit(100, f"Распаковка {step_label}…")
                 with zipfile.ZipFile(zip_path, "r") as z:
                     z.extractall(get_llama_dir())
 
-                # Чистим временный zip
                 try:
                     os.remove(zip_path)
                 except OSError:
@@ -448,8 +428,10 @@ class RuntimeDownloadWorker(QObject):
                 f.write(self.backend_id)
 
             self.progress.emit(100, f"Движок {config['title']} готов!")
-            self.finished.emit(self.backend_id)
+            self.download_finished.emit(self.backend_id)
 
+        except DownloadCancelled:
+            return
         except Exception as e:
             self.failed.emit(self.backend_id, str(e))
         finally:

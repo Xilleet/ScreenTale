@@ -483,8 +483,8 @@ class AppController(QObject):
         self._runtime_worker = RuntimeDownloadWorker(backend_id)
         self._runtime_worker.progress.connect(self.settings_win.runtime_progress)
         self._runtime_worker.failed.connect(self._on_runtime_failed)
-        self._runtime_worker.finished.connect(self._on_runtime_finished)
-        self._runtime_worker.start_download()
+        self._runtime_worker.download_finished.connect(self._on_runtime_finished)
+        self._runtime_worker.start()
 
     def _on_runtime_failed(self, backend_id: str, error: str):
         print(f"[ctrl] Ошибка установки рантайма {backend_id}: {error}")
@@ -517,8 +517,8 @@ class AppController(QObject):
         self._gguf_worker.failed.connect(
             lambda fn, err: self.settings_win.model_failed("qwen", err)
         )
-        self._gguf_worker.finished.connect(self._on_gguf_download_finished)
-        self._gguf_worker.start_download()
+        self._gguf_worker.download_finished.connect(self._on_gguf_download_finished)
+        self._gguf_worker.start()
 
     def _on_gguf_download_finished(self, filename: str):
         self.settings.set("selected_gguf", filename)
@@ -667,7 +667,12 @@ class AppController(QObject):
             if target_cluster:
                 target_text = target_cluster["text"].strip()
                 if target_text:
-                    print(f"[ctrl] Выделен целевой баббл под мышкой: {target_text!r}")
+                    print(
+                        f"[ctrl] Выделен целевой баббл под мышкой: {target_text[:60]!r}"
+                    )
+                    vlog(
+                        f"[ctrl] Выделен целевой баббл под мышкой (full): {target_text!r}"
+                    )
 
                     # ИСПРАВЛЕНО: у b['rect'] формат (x, y, w, h), переводим в QRect для .center() и .contains()
                     self._last_blocks = [
@@ -759,9 +764,8 @@ class AppController(QObject):
                 numbered_prompt = "\n".join(
                     f"[{i + 1}] {c['text']}" for i, c in enumerate(clusters)
                 )
-                print(
-                    f"[ctrl] Структурированный запрос из {len(clusters)} бабблов:\n{numbered_prompt}"
-                )
+                print(f"[ctrl] Структурированный запрос из {len(clusters)} бабблов")
+                vlog(f"[ctrl] Структурированный запрос (full):\n{numbered_prompt}")
                 # P0: передаём clusters, чтобы response-side не re-кластеризовал.
                 self._request_translation(
                     numbered_prompt, blocks=blocks, clusters=clusters
@@ -1613,9 +1617,7 @@ class AppController(QObject):
         self._update_worker = UpdateDownloadWorker(manifest_data)
         self._update_worker.progress.connect(self._on_update_progress)
         self._update_worker.failed.connect(self._on_update_failed)
-        self._update_worker.finished.connect(self._on_update_ready_to_restart)
-        # F3: QThread.start() вместо старого start_download() (который плодил
-        # threading.Thread и эмитил Qt-сигналы из не-Qt-потока).
+        self._update_worker.download_finished.connect(self._on_update_ready_to_restart)
         self._update_worker.start()
 
     def _on_update_progress(self, percent: int, label: str):
@@ -1648,9 +1650,16 @@ class AppController(QObject):
             self.tray.hide()
 
         # 2. Мягко останавливаем воркеры
-        if self._auto_worker is not None:
-            self._auto_worker.requestInterruption()
-            self._auto_worker.wait(2000)
+        for w_attr in (
+            "_auto_worker",
+            "_runtime_worker",
+            "_gguf_worker",
+            "_update_worker",
+        ):
+            worker = getattr(self, w_attr, None)
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                worker.wait(2000)
         self.ocr.stop()
         self.model_manager.stop()
         self.hotkeys.shutdown()

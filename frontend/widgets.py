@@ -1,5 +1,19 @@
 import math
+import sys
 import time
+from ctypes import wintypes
+
+WM_NCHITTEST = 0x0084
+HTTRANSPARENT = -1
+
+
+def is_win32_nchittest(event_type, message) -> bool:
+    """True, если нативное событие Windows является запросом WM_NCHITTEST."""
+    if event_type == b"windows_generic_MSG" and sys.platform == "win32":
+        msg = wintypes.MSG.from_address(int(message))
+        return msg.message == WM_NCHITTEST
+    return False
+
 
 from PySide6.QtCore import (
     Property,
