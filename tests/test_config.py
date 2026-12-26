@@ -19,13 +19,14 @@ def test_defaults_contain_opacity_keys():
     """
     assert "frame_opacity" in DEFAULTS, "DEFAULTS должен содержать frame_opacity"
     assert "text_opacity" in DEFAULTS, "DEFAULTS должен содержать text_opacity"
-    assert "text_outline" not in DEFAULTS, "text_outline удалён в v0.8 — не должен остаться"
+    assert "text_outline" not in DEFAULTS, (
+        "text_outline удалён в v0.8 — не должен остаться"
+    )
     assert "opacity" not in DEFAULTS, "старый ключ opacity переименован в frame_opacity"
 
 
 def test_defaults_ranges_sane():
-    """opacity-ключи — float в диапазоне 0..1. Иначе ползунки будут читать кривое.
-    """
+    """opacity-ключи — float в диапазоне 0..1. Иначе ползунки будут читать кривое."""
     assert 0.0 <= DEFAULTS["frame_opacity"] <= 1.0
     assert 0.0 <= DEFAULTS["text_opacity"] <= 1.0
 
@@ -79,19 +80,25 @@ def test_settings_load_legacy_opacity_migrates(temp_data_dir):
     cfg_path = temp_data_dir / "config.json"
     # Старый формат v0.7
     with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump({
-            "opacity": 0.65,
-            "theme": "dark",
-            "font_size": 14,
-        }, f)
+        json.dump(
+            {
+                "opacity": 0.65,
+                "theme": "dark",
+                "font_size": 14,
+            },
+            f,
+        )
 
     sm = SettingsManager()
-    assert abs(sm.get("frame_opacity") - 0.65) < 0.001, \
+    assert abs(sm.get("frame_opacity") - 0.65) < 0.001, (
         "старый `opacity` должен мигрировать в `frame_opacity`"
-    assert sm.get("opacity") is None, \
+    )
+    assert sm.get("opacity") is None, (
         "старый `opacity` ключ не должен остаться в _values"
-    assert sm.get("text_opacity") == 1.0, \
+    )
+    assert sm.get("text_opacity") == 1.0, (
         "text_opacity должен быть дефолтным, т.к. в старом config его не было"
+    )
 
 
 def test_settings_load_with_existing_frame_opacity(temp_data_dir):
@@ -100,10 +107,13 @@ def test_settings_load_with_existing_frame_opacity(temp_data_dir):
     """
     cfg_path = temp_data_dir / "config.json"
     with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump({
-            "opacity": 0.99,        # старый
-            "frame_opacity": 0.50,  # новый — должен победить
-        }, f)
+        json.dump(
+            {
+                "opacity": 0.99,  # старый
+                "frame_opacity": 0.50,  # новый — должен победить
+            },
+            f,
+        )
 
     sm = SettingsManager()
     assert abs(sm.get("frame_opacity") - 0.50) < 0.001
@@ -117,10 +127,13 @@ def test_settings_does_not_load_unknown_keys(temp_data_dir):
     """
     cfg_path = temp_data_dir / "config.json"
     with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump({
-            "frame_opacity": 0.5,
-            "definitely_unknown_key_2024": "should_be_ignored",
-        }, f)
+        json.dump(
+            {
+                "frame_opacity": 0.5,
+                "definitely_unknown_key_2024": "should_be_ignored",
+            },
+            f,
+        )
 
     sm = SettingsManager()
     assert sm.get("definitely_unknown_key_2024") is None
@@ -165,8 +178,9 @@ def test_settings_save_does_not_persist_immediately(temp_data_dir):
     sm.set("frame_opacity", 0.42)
     sm.save()
     # Файл НЕ существует — save() только взвёл таймер
-    assert not (temp_data_dir / "config.json").exists(), \
+    assert not (temp_data_dir / "config.json").exists(), (
         "save() должна быть debounced — немедленной записи на диск быть не должно"
+    )
 
 
 def test_settings_force_save_persists_immediately(temp_data_dir):
@@ -192,7 +206,7 @@ def test_handle_exit_persists_synchronously(temp_data_dir, qapp):
     from frontend.settings_window import SettingsWindow
 
     sm = SettingsManager()
-    sm.set("frame_opacity", 0.42)   # только что изменили
+    sm.set("frame_opacity", 0.42)  # только что изменили
     # Имитируем SettingsManager.changed без полной перезаписи
 
     hotkeys = HotkeyManager()
@@ -208,5 +222,6 @@ def test_handle_exit_persists_synchronously(temp_data_dir, qapp):
     assert cfg_path.exists(), "_handle_exit должен был сделать force_save()"
     with open(cfg_path, encoding="utf-8") as f:
         data = __import__("json").load(f)
-    assert abs(data["frame_opacity"] - 0.42) < 0.001, \
+    assert abs(data["frame_opacity"] - 0.42) < 0.001, (
         "настройки должны сохраниться синхронно при выходе"
+    )

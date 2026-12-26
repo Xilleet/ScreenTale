@@ -24,8 +24,7 @@ from backend.languages import (
 
 def test_languages_count():
     """Должно быть 12 «золотых» языков (Any-to-Any пул)."""
-    assert len(LANGUAGES) >= 12, \
-        f"ожидалось >=12 языков, получено {len(LANGUAGES)}"
+    assert len(LANGUAGES) >= 12, f"ожидалось >=12 языков, получено {len(LANGUAGES)}"
 
 
 def test_languages_have_required_keys():
@@ -84,8 +83,9 @@ def test_build_llm_system_prompt_contains_key_instructions():
     prompt = build_llm_system_prompt("en", "ru")
     assert "concise" in prompt.lower() or "CONCISE" in prompt
     assert "CONCISE" in prompt, "промпт должен требовать компактный перевод"
-    assert "[1]" in prompt or "[2]" in prompt, \
+    assert "[1]" in prompt or "[2]" in prompt, (
         "промпт должен инструктировать про сохранение нумерации"
+    )
     assert "Russian" in prompt, "промпт должен называть целевой язык"
 
 

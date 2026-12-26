@@ -21,9 +21,9 @@ def test_normalize_single_newline_to_space():
     text = "Line one\nLine two\n\nNew paragraph"
     result = normalize_ocr_text(text)
     assert "Line one Line two" in result
-    assert "Line two\n\nNew paragraph" in result or \
-           "Line two  New paragraph" in result, \
-           f"двойной \\n\\n должен сохраниться, получено: {result!r}"
+    assert (
+        "Line two\n\nNew paragraph" in result or "Line two  New paragraph" in result
+    ), f"двойной \\n\\n должен сохраниться, получено: {result!r}"
 
 
 def test_normalize_typographic_quotes():
@@ -73,8 +73,12 @@ def test_normalize_does_not_replace_o_in_words():
     assert "Hello" in result
     assert "World" in result
     # Если вдруг станет "Hell0 W0rld" — это баг
-    assert "0" not in result or "0" in result and result.count("0") == 0 or \
-           "0" not in result.replace("Hello", "").replace("World", "").replace("OK", "")
+    assert (
+        "0" not in result
+        or "0" in result
+        and result.count("0") == 0
+        or "0" not in result.replace("Hello", "").replace("World", "").replace("OK", "")
+    )
 
 
 def test_normalize_collapses_whitespace():
@@ -114,8 +118,9 @@ def test_normalize_preserves_cjk_no_space():
     text = "記\n憶"
     result = normalize_ocr_text(text)
     # Между CJK символами \\n должен стать пустой строкой (склейка), не пробелом
-    assert "記 憶" not in result, \
+    assert "記 憶" not in result, (
         f"между CJK не должно быть пробела от \\n, получено: {result!r}"
+    )
     assert "記憶" in result, f"ожидалась склейка без пробела, получено: {result!r}"
 
 
@@ -160,5 +165,6 @@ def test_normalize_double_newline_preserved():
     text = "First paragraph\n\nSecond paragraph"
     result = normalize_ocr_text(text)
     # Одинокий \\n заменяется на пробел, но \\n\\n должен сохраниться
-    assert "\n\n" in result or "  " in result, \
+    assert "\n\n" in result or "  " in result, (
         f"двойной \\n\\n должен сохраниться, получено: {result!r}"
+    )

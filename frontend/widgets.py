@@ -63,7 +63,11 @@ class ToggleSwitch(QAbstractButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(QColor(PALETTE["stroke"]), 1))
-        p.setBrush(QColor(PALETTE["accent"]) if self.isChecked() else QColor(PALETTE["bg_hover"]))
+        p.setBrush(
+            QColor(PALETTE["accent"])
+            if self.isChecked()
+            else QColor(PALETTE["bg_hover"])
+        )
         p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 11, 11)
         d = self.height() - 8
         x = 4 + self._pos * (self.width() - d - 8)
@@ -129,12 +133,27 @@ class SegmentedControl(QFrame):
 # HotkeyRecorder — кнопка-записыватель сочетания
 # ============================================================
 _MOD_QT_KEYS = {
-    Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt,
-    Qt.Key.Key_Meta, Qt.Key.Key_AltGr, Qt.Key.Key_CapsLock,
+    Qt.Key.Key_Control,
+    Qt.Key.Key_Shift,
+    Qt.Key.Key_Alt,
+    Qt.Key.Key_Meta,
+    Qt.Key.Key_AltGr,
+    Qt.Key.Key_CapsLock,
 }
 
-_VK_NAMES = {0xC0: "`", 0xBD: "-", 0xBB: "=", 0xDB: "[", 0xDD: "]",
-             0xBA: ";", 0xDE: "'", 0xBC: ",", 0xBE: ".", 0xBF: "/", 0xDC: "\\"}
+_VK_NAMES = {
+    0xC0: "`",
+    0xBD: "-",
+    0xBB: "=",
+    0xDB: "[",
+    0xDD: "]",
+    0xBA: ";",
+    0xDE: "'",
+    0xBC: ",",
+    0xBE: ".",
+    0xBF: "/",
+    0xDC: "\\",
+}
 
 
 def _vk_name(vk: int) -> str:
@@ -148,19 +167,27 @@ def _vk_name(vk: int) -> str:
 
 def _mods_label(mods: int) -> str:
     parts = []
-    if mods & MOD_CONTROL: parts.append("Ctrl")
-    if mods & MOD_ALT: parts.append("Alt")
-    if mods & MOD_SHIFT: parts.append("Shift")
-    if mods & MOD_WIN: parts.append("Win")
+    if mods & MOD_CONTROL:
+        parts.append("Ctrl")
+    if mods & MOD_ALT:
+        parts.append("Alt")
+    if mods & MOD_SHIFT:
+        parts.append("Shift")
+    if mods & MOD_WIN:
+        parts.append("Win")
     return "+".join(parts)
 
 
 def _qt_mods_to_native(qt_mods) -> int:
     n = 0
-    if qt_mods & Qt.KeyboardModifier.ControlModifier: n |= MOD_CONTROL
-    if qt_mods & Qt.KeyboardModifier.AltModifier: n |= MOD_ALT
-    if qt_mods & Qt.KeyboardModifier.ShiftModifier: n |= MOD_SHIFT
-    if qt_mods & Qt.KeyboardModifier.MetaModifier: n |= MOD_WIN
+    if qt_mods & Qt.KeyboardModifier.ControlModifier:
+        n |= MOD_CONTROL
+    if qt_mods & Qt.KeyboardModifier.AltModifier:
+        n |= MOD_ALT
+    if qt_mods & Qt.KeyboardModifier.ShiftModifier:
+        n |= MOD_SHIFT
+    if qt_mods & Qt.KeyboardModifier.MetaModifier:
+        n |= MOD_WIN
     return n
 
 
@@ -257,13 +284,15 @@ class HotkeyRecorder(QPushButton):
 # StatusPill — цветной кружок-статус + текст
 # ============================================================
 class StatusPill(QWidget):
-
     def _color_for(self, state):
-        if state == "ok":    return QColor(PALETTE["green"])
-        if state == "busy":  return QColor(PALETTE["yellow"])
-        if state == "error": return QColor(PALETTE["red"])
+        if state == "ok":
+            return QColor(PALETTE["green"])
+        if state == "busy":
+            return QColor(PALETTE["yellow"])
+        if state == "error":
+            return QColor(PALETTE["red"])
         return QColor(PALETTE["text_dim"])
-        
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._state = "off"
@@ -302,8 +331,11 @@ class StatusPill(QWidget):
         p.setBrush(c)
         p.drawEllipse(3, 7, 8, 8)
         p.setPen(QColor(PALETTE["text_dim"]))
-        p.drawText(QRect(18, 0, self.width() - 18, self.height()),
-                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._text)
+        p.drawText(
+            QRect(18, 0, self.width() - 18, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._text,
+        )
 
 
 # ============================================================
@@ -348,7 +380,9 @@ class BusyBar(QWidget):
             x = -bar + self._pos * (w + 2 * bar)
             p.drawRoundedRect(QRectF(x, 0, bar, self.height()), 2, 2)
         else:
-            p.drawRoundedRect(QRectF(0, 0, w * self._value / 100.0, self.height()), 2, 2)
+            p.drawRoundedRect(
+                QRectF(0, 0, w * self._value / 100.0, self.height()), 2, 2
+            )
 
 
 # ============================================================
@@ -388,15 +422,15 @@ class Toast(QLabel):
         if parent:
             avail_w = parent.width() - self._left_offset
             x = self._left_offset + (avail_w - self.width()) // 2
-            
+
             # Базовый отступ снизу
             y = parent.height() - self.height() - 22
-            
+
             # Если в SettingsWindow открыт баннер обновления — поднимаем тост выше баннера
             if hasattr(parent, "update_banner") and parent.update_banner.isVisible():
                 banner_h = parent.update_banner.height()
                 y = parent.height() - self.height() - banner_h - 32
-                
+
             self.move(x, y)
 
     def _fade_out(self):
@@ -412,6 +446,7 @@ class Toast(QLabel):
 
 # Кнопка с крутящейся неоновой рамкой
 
+
 class GlowingPinButton(QPushButton):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -423,7 +458,7 @@ class GlowingPinButton(QPushButton):
         self._anim.setDuration(2000)  # 2 секунды на 1 полный оборот
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(360.0)
-        self._anim.setLoopCount(-1)   # Бесконечный цикл
+        self._anim.setLoopCount(-1)  # Бесконечный цикл
 
     def _get_angle(self):
         return self._angle
@@ -438,7 +473,9 @@ class GlowingPinButton(QPushButton):
         self._is_pinned = pinned
         if pinned:
             self._anim.start()
-            self.setStyleSheet("background: rgba(74, 222, 128, 0.08); color: #4ade80; font-weight: 600; border: none; border-radius: 8px;")
+            self.setStyleSheet(
+                "background: rgba(74, 222, 128, 0.08); color: #4ade80; font-weight: 600; border: none; border-radius: 8px;"
+            )
         else:
             self._anim.stop()
             self.setStyleSheet("")  # Сброс к дефолту
@@ -455,14 +492,14 @@ class GlowingPinButton(QPushButton):
 
             # Создаём конический градиент (как радар)
             grad = QConicalGradient(self.rect().center(), self._angle)
-            grad.setColorAt(0.0, QColor(74, 222, 128, 0))     # Прозрачный хвост
-            grad.setColorAt(0.7, QColor(74, 222, 128, 0))     # Пустота
-            grad.setColorAt(0.9, QColor(74, 222, 128, 255))   # Яркая голова «змейки»
-            grad.setColorAt(1.0, QColor(74, 222, 128, 0))     # Резкий срез
+            grad.setColorAt(0.0, QColor(74, 222, 128, 0))  # Прозрачный хвост
+            grad.setColorAt(0.7, QColor(74, 222, 128, 0))  # Пустота
+            grad.setColorAt(0.9, QColor(74, 222, 128, 255))  # Яркая голова «змейки»
+            grad.setColorAt(1.0, QColor(74, 222, 128, 0))  # Резкий срез
 
             pen = QPen(grad, 1.5)  # Толщина обводки 1.5 px
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
-            
+
             # Рисуем рамку по контуру кнопки (с небольшим отступом внутрь)
             p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 7, 7)

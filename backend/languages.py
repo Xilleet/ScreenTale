@@ -147,6 +147,7 @@ def build_llm_system_prompt(src_code: str, dst_code: str) -> str:
         f"- Output ONLY the final translation, without notes, explanations, or quotes."
     )
 
+
 def format_pair_badge(src_code: str, dst_code: str) -> str:
     """Краткий бейдж для кнопки тулбара: 🇬🇧 ➔ 🇷🇺"""
     src_flag = get_lang_flag(src_code)

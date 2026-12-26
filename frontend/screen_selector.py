@@ -1,4 +1,5 @@
 """Оверлей выделения области экрана (перед OCR)."""
+
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QApplication, QWidget
@@ -18,19 +19,19 @@ class ScreenSelector(QWidget):
         self._current = None
 
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.Tool
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus) 
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         screen = QApplication.primaryScreen()
         self.setGeometry(screen.virtualGeometry())
         self.show()
         self.activateWindow()
-        self.setFocus()   
+        self.setFocus()
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -47,7 +48,9 @@ class ScreenSelector(QWidget):
                 p.fillRect(rect, Qt.GlobalColor.transparent)
 
                 # 3. Рисуем контрастную двойную рамку (тёмная 3px + белая 1px)
-                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+                p.setCompositionMode(
+                    QPainter.CompositionMode.CompositionMode_SourceOver
+                )
                 p.setBrush(Qt.BrushStyle.NoBrush)
 
                 # Тёмная внешняя обводка (чтобы рамку было видно на светлых фонах)

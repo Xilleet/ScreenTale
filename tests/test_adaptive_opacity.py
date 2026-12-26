@@ -17,14 +17,17 @@ sample_background_color («Хамелеон» по углам), но с обра
 4. _set_adaptive_enabled включает/выключает таймеры и сбрасывает кэш.
 5. config: DEFAULTS содержит adaptive_opacity=False, ключ грузится из json.
 """
+
 import pytest
 from PySide6.QtCore import QRect
 
 # --------------------------- чистая математика ---------------------------
 
+
 def test_map_luminance_dark_bg_returns_base():
     """Тёмный фон (luminance→0) → alpha остаётся на базе (прозрачней)."""
     from frontend.translate_window import map_luminance_to_opacity
+
     assert map_luminance_to_opacity(0.0, 0.3) == 0.3
     assert map_luminance_to_opacity(0.0, 0.78) == 0.78
 
@@ -35,6 +38,7 @@ def test_map_luminance_light_bg_returns_ceiling():
         ADAPT_OPACITY_CEILING,
         map_luminance_to_opacity,
     )
+
     assert map_luminance_to_opacity(255.0, 0.3) == ADAPT_OPACITY_CEILING
     assert map_luminance_to_opacity(255.0, 0.78) == ADAPT_OPACITY_CEILING
 
@@ -45,6 +49,7 @@ def test_map_luminance_monotonic_between_extremes():
         ADAPT_OPACITY_CEILING,
         map_luminance_to_opacity,
     )
+
     base = 0.2
     mid_low = map_luminance_to_opacity(64.0, base)
     mid_hi = map_luminance_to_opacity(191.0, base)
@@ -54,12 +59,14 @@ def test_map_luminance_monotonic_between_extremes():
 def test_map_luminance_negative_means_no_adaptation():
     """luminance<0 (замер не удался) → возвращаем base, адаптации нет."""
     from frontend.translate_window import map_luminance_to_opacity
+
     assert map_luminance_to_opacity(-1.0, 0.5) == 0.5
 
 
 def test_map_luminance_never_below_base():
     """Адаптация только ПОДНИМАЕТ alpha от base — никогда не ниже."""
     from frontend.translate_window import map_luminance_to_opacity
+
     base = 0.6
     for lum in (0, 32, 128, 200, 255):
         assert map_luminance_to_opacity(float(lum), base) >= base - 1e-9
@@ -71,21 +78,24 @@ def test_map_luminance_clamps_out_of_range():
         ADAPT_OPACITY_CEILING,
         map_luminance_to_opacity,
     )
+
     assert map_luminance_to_opacity(999.0, 0.3) == ADAPT_OPACITY_CEILING
     assert map_luminance_to_opacity(-50.0, 0.3) == 0.3
-    assert map_luminance_to_opacity(128.0, 1.5) == 1.0   # base зажат к 1.0
+    assert map_luminance_to_opacity(128.0, 1.5) == 1.0  # base зажат к 1.0
     assert map_luminance_to_opacity(128.0, -0.5) >= 0.0  # base зажат к 0.0
 
 
 def test_map_luminance_ceiling_respects_base_when_base_high():
     """Если base выше ceiling — ceiling прижимается к base (не уменьшаем)."""
     from frontend.translate_window import map_luminance_to_opacity
+
     # base=0.95 > дефолтного ceiling=0.92 → ceiling прижимается вверх к base
     assert map_luminance_to_opacity(255.0, 0.95) == 0.95
     assert map_luminance_to_opacity(0.0, 0.95) == 0.95
 
 
 # --------------------- sample_surrounding_luminance ----------------------
+
 
 def test_sample_luminance_returns_minus1_when_grab_raises(monkeypatch):
     """Если ImageGrab.grab бросает исключение — возвращаем -1 (graceful fallback).
@@ -102,6 +112,7 @@ def test_sample_luminance_returns_minus1_when_grab_raises(monkeypatch):
 
     def _boom(*a, **kw):
         raise RuntimeError("simulated grab failure")
+
     monkeypatch.setattr(ImageGrab, "grab", _boom)
     lum = sample_surrounding_luminance(QRect(100, 100, 300, 120))
     assert lum == -1.0, "при ошибке grab функция должна вернуть -1 (fallback)"
@@ -134,10 +145,12 @@ def test_sample_luminance_rejects_degenerate_bbox(monkeypatch):
 
 # --------------------------- TranslateWindow -----------------------------
 
+
 @pytest.fixture
 def trans_win(qapp, settings):
     """TranslateWindow с временной папкой data/."""
     from frontend.translate_window import TranslateWindow
+
     win = TranslateWindow(settings)
     yield win
     win.deleteLater()
@@ -169,6 +182,7 @@ def test_adaptive_on_with_cached_luminance_remaps_to_ceiling(trans_win):
         ADAPT_OPACITY_CEILING,
         map_luminance_to_opacity,
     )
+
     trans_win._adaptive_on = True
     trans_win._last_luminance = 255.0
     trans_win.update_frame_opacity(0.3)
@@ -235,6 +249,7 @@ def test_adaptive_does_not_touch_text_opacity_effect(trans_win):
     Адаптация меняет только QSS подложки, не трогая текст.
     """
     from PySide6.QtWidgets import QGraphicsOpacityEffect
+
     trans_win._set_adaptive_enabled(True)
     trans_win.update_frame_opacity(0.5)
     eff = trans_win.text_widget.graphicsEffect()
@@ -244,6 +259,7 @@ def test_adaptive_does_not_touch_text_opacity_effect(trans_win):
 def test_border_frame_keeps_drop_shadow_with_adaptive(trans_win):
     """Регресс: drop shadow на border_frame остаётся при включённой адаптации."""
     from PySide6.QtWidgets import QGraphicsDropShadowEffect
+
     trans_win._set_adaptive_enabled(True)
     trans_win.update_frame_opacity(0.3)
     eff = trans_win.border_frame.graphicsEffect()
@@ -252,9 +268,11 @@ def test_border_frame_keeps_drop_shadow_with_adaptive(trans_win):
 
 # -------------------------------- config ---------------------------------
 
+
 def test_config_defaults_has_adaptive_opacity_false():
     """Новый ключ добавлен в DEFAULTS и по умолчанию выключен (opt-in)."""
     from backend.config import DEFAULTS
+
     assert "adaptive_opacity" in DEFAULTS
     assert DEFAULTS["adaptive_opacity"] is False
 
@@ -264,6 +282,7 @@ def test_config_loads_adaptive_opacity(settings):
     settings.set("adaptive_opacity", True, save=False)
     # повторно создаём менеджер поверх того же temp config — должно подхватиться
     from backend.config import SettingsManager
+
     settings.force_save()
     sm2 = SettingsManager()
     assert sm2.get("adaptive_opacity") is True

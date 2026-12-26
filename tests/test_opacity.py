@@ -15,6 +15,7 @@ QGraphicsOpacityEffect на QTextEdit — это приводило к багу:
 4. _build_frame_qss всегда сохраняет border-radius, иначе текст снова
    начнёт «выезжать».
 """
+
 import pytest
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QGraphicsDropShadowEffect, QGraphicsOpacityEffect
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import QGraphicsDropShadowEffect, QGraphicsOpacityEffect
 def trans_win(qapp, settings):
     """TranslateWindow с временной папкой data/."""
     from frontend.translate_window import TranslateWindow
+
     win = TranslateWindow(settings)
     yield win
     win.deleteLater()
@@ -54,8 +56,9 @@ def test_border_frame_keeps_drop_shadow(trans_win):
     QColor alpha для текста — shadow на border_frame снова работает.
     """
     eff = trans_win.border_frame.graphicsEffect()
-    assert isinstance(eff, QGraphicsDropShadowEffect), \
+    assert isinstance(eff, QGraphicsDropShadowEffect), (
         "border_frame должен иметь QGraphicsDropShadowEffect (мягкая тень окна)"
+    )
 
 
 def test_text_opacity_applied_to_foreground_alpha(trans_win, settings):
@@ -74,8 +77,9 @@ def test_text_opacity_applied_to_foreground_alpha(trans_win, settings):
     fmt = cursor.charFormat()
     color = fmt.foreground().color()
     # 0.5 * 255 = 127.5 → 127 (int). Допускаем ±5 на округление float.
-    assert 120 <= color.alpha() <= 132, \
+    assert 120 <= color.alpha() <= 132, (
         f"alpha должна быть ~127 при text_opacity=0.5, получено {color.alpha()}"
+    )
 
 
 def test_text_opacity_full_alpha_at_1(trans_win, settings):
@@ -128,8 +132,9 @@ def test_text_opacity_change_rerenders_history(trans_win, settings):
     cursor = QTextCursor(doc)
     cursor.movePosition(QTextCursor.MoveOperation.Start)
     new_alpha = cursor.charFormat().foreground().color().alpha()
-    assert 70 <= new_alpha <= 82, \
+    assert 70 <= new_alpha <= 82, (
         f"alpha должна быть ~76 при text_opacity=0.3, получено {new_alpha}"
+    )
 
 
 def test_history_cached_after_show_translation(trans_win):
@@ -157,21 +162,20 @@ def test_frame_opacity_qss_preserves_border_radius(trans_win, settings):
     """
     for opacity in [0.0, 0.1, 0.5, 0.78, 1.0]:
         qss = trans_win._build_frame_qss(opacity)
-        assert "border-radius: 14px" in qss, \
+        assert "border-radius: 14px" in qss, (
             f"border-radius потерян при frame_opacity={opacity}: {qss!r}"
+        )
 
 
 def test_frame_opacity_qss_alpha_scales(trans_win):
-    """RGBA alpha в QSS масштабируется с frame_opacity.
-    """
+    """RGBA alpha в QSS масштабируется с frame_opacity."""
     # 1.0 → alpha=255
     qss_full = trans_win._build_frame_qss(1.0)
     assert "rgba(22, 22, 26, 255)" in qss_full
 
     # 0.5 → alpha≈127 (0.5*255=127.5→127)
     qss_half = trans_win._build_frame_qss(0.5)
-    assert "rgba(22, 22, 26, 127)" in qss_half or \
-           "rgba(22, 22, 26, 128)" in qss_half
+    assert "rgba(22, 22, 26, 127)" in qss_half or "rgba(22, 22, 26, 128)" in qss_half
 
     # 0.0 → alpha=0
     qss_zero = trans_win._build_frame_qss(0.0)

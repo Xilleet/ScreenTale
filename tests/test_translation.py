@@ -79,6 +79,7 @@ def test_parse_strips_whitespace_in_blocks():
 # is_target_script — детекция «на экране уже целевой язык»
 # ============================================================================
 
+
 def test_is_target_script_ru_cyrillic():
     """Текст преимущественно кириллица → True для dst=ru."""
     assert is_target_script("Привет, мир!", "ru") is True

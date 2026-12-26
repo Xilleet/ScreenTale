@@ -7,6 +7,7 @@
     temp_data_dir  — временная папка data/, изолированная от боевой
     settings       — SettingsManager с temp_data_dir
 """
+
 import os
 import sys
 
@@ -27,6 +28,7 @@ import pytest
 def _import_qt():
     """Ленивый импорт PySide6 — нужен только Qt-тестам."""
     from PySide6.QtWidgets import QApplication
+
     return QApplication
 
 
@@ -63,6 +65,7 @@ def temp_data_dir(tmp_path, monkeypatch):
 
     # CONFIG_PATH вычисляется при импорте config.py, поэтому патчим сам атрибут.
     import backend.config as cfg
+
     monkeypatch.setattr(cfg, "CONFIG_PATH", str(config_path), raising=True)
     monkeypatch.setattr(cfg, "get_data_dir", lambda: str(data_dir), raising=True)
 
@@ -73,6 +76,7 @@ def temp_data_dir(tmp_path, monkeypatch):
 def settings(temp_data_dir):
     """Готовый SettingsManager с temp_data_dir."""
     from backend.config import SettingsManager
+
     sm = SettingsManager()
     yield sm
     # force_save не нужен — temp_data_dir всё равно умрёт с tmp_path.

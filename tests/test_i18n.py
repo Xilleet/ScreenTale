@@ -31,8 +31,9 @@ def test_load_locale_en():
     """load_locale('en') загружает английскую локаль."""
     load_locale("en")
     # Проверяем, что какой-то известный ключ переведён
-    assert t("sidebar.general", default="") != "sidebar.general", \
+    assert t("sidebar.general", default="") != "sidebar.general", (
         "после load_locale('en') t('sidebar.general') должен возвращать перевод"
+    )
 
 
 def test_load_locale_ru():
@@ -45,8 +46,10 @@ def test_load_locale_unknown_falls_back_to_en():
     """load_locale('xx') для несуществующего языка → fallback на en."""
     load_locale("xx")  # не должно упасть
     # t() должна возвращать перевод из en fallback
-    assert t("sidebar.general", default="fallback") in ("fallback",) or \
-           t("sidebar.general", default="") != "sidebar.general"
+    assert (
+        t("sidebar.general", default="fallback") in ("fallback",)
+        or t("sidebar.general", default="") != "sidebar.general"
+    )
 
 
 def test_get_available_ui_languages_includes_en_ru():
@@ -72,5 +75,6 @@ def test_detect_system_ui_lang_returns_known():
     не должно быть в текущем пуле локализаций.
     """
     result = detect_system_ui_lang()
-    assert result in ("ru", "en"), \
+    assert result in ("ru", "en"), (
         f"detect_system_ui_lang должен вернуть 'ru' или 'en', получено: {result!r}"
+    )

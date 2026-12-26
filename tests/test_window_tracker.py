@@ -5,7 +5,6 @@
 - Браузеры (chrome.exe, firefox.exe) засоряют меню привязки.
 - ScreenTale сам себя видит в списке (бесконечный цикл привязки).
 """
-import pytest
 
 from backend.window_tracker import SYSTEM_EXCLUDES
 
@@ -14,32 +13,37 @@ def test_system_excludes_includes_xbox_game_bar_new_names():
     """Xbox Game Bar в Win10/11 называется Microsoft.XboxGamingOverlay.exe,
     а не gamebar.exe (старое имя). Должны быть оба — для совместимости.
     """
-    assert "microsoft.xboxgamingoverlay.exe" in SYSTEM_EXCLUDES, \
+    assert "microsoft.xboxgamingoverlay.exe" in SYSTEM_EXCLUDES, (
         "SYSTEM_EXCLUDES должен включать Microsoft.XboxGamingOverlay.exe (новое имя Game Bar)"
-    assert "microsoft.xboxgamebar.exe" in SYSTEM_EXCLUDES, \
+    )
+    assert "microsoft.xboxgamebar.exe" in SYSTEM_EXCLUDES, (
         "SYSTEM_EXCLUDES должен включать Microsoft.XboxGameBar.exe (альтернативное имя)"
+    )
 
 
 def test_system_excludes_includes_browsers():
     """Браузеры обычно не нужны как «игры» — засоряют меню привязки."""
     for browser in ("chrome.exe", "firefox.exe", "msedge.exe"):
-        assert browser in SYSTEM_EXCLUDES, \
+        assert browser in SYSTEM_EXCLUDES, (
             f"SYSTEM_EXCLUDES должен включать {browser} — иначе попадёт в список игр"
+        )
 
 
 def test_system_excludes_includes_messengers():
     """Мессенджеры (Discord, Telegram, Slack) не должны быть в списке игр."""
     for messenger in ("discord.exe", "telegram.exe", "slack.exe"):
-        assert messenger in SYSTEM_EXCLUDES, \
+        assert messenger in SYSTEM_EXCLUDES, (
             f"SYSTEM_EXCLUDES должен включать {messenger} — мессенджеры не игры"
+        )
 
 
 def test_system_excludes_includes_game_launchers():
     """Steam-клиент (не сама игра) — должен быть в exclude, т.к. это лаунчер.
     Сама игра (например, eldenring.exe) — НЕ в exclude, это и есть игра.
     """
-    assert "steam.exe" in SYSTEM_EXCLUDES, \
+    assert "steam.exe" in SYSTEM_EXCLUDES, (
         "steam.exe (клиент Steam) должен быть в exclude — это лаунчер, не игра"
+    )
     assert "steamwebhelper.exe" in SYSTEM_EXCLUDES
 
 
@@ -50,10 +54,10 @@ def test_system_excludes_includes_terminals():
     сравнения. Реальное имя процесса на Win11 — WindowsTerminal.exe, но в
     SYSTEM_EXCLUDES оно лежит как windowsterminal.exe.
     """
-    for terminal in ("cmd.exe", "powershell.exe", "conhost.exe",
-                     "windowsterminal.exe"):
-        assert terminal in SYSTEM_EXCLUDES, \
+    for terminal in ("cmd.exe", "powershell.exe", "conhost.exe", "windowsterminal.exe"):
+        assert terminal in SYSTEM_EXCLUDES, (
             f"SYSTEM_EXCLUDES должен включать {terminal} — терминалы не игры"
+        )
 
 
 def test_system_excludes_screentale_self():
@@ -74,8 +78,9 @@ def test_system_excludes_all_lowercase():
     имена будут mixed-case, сравнение не сработает.
     """
     for name in SYSTEM_EXCLUDES:
-        assert name == name.lower(), \
+        assert name == name.lower(), (
             f"SYSTEM_EXCLUDES имя должно быть lowercase: {name!r}"
+        )
 
 
 def test_system_excludes_count_grew():
@@ -83,5 +88,6 @@ def test_system_excludes_count_grew():
 
     Грубая проверка, что список реально расширили, а не сузили.
     """
-    assert len(SYSTEM_EXCLUDES) >= 25, \
+    assert len(SYSTEM_EXCLUDES) >= 25, (
         f"SYSTEM_EXCLUDES должен содержать >=25 имён, сейчас {len(SYSTEM_EXCLUDES)}"
+    )

@@ -3,6 +3,7 @@
 Перехватывает stdout/stderr (принты, warning'и библиотек) и faulthandler
 (нативные краши) — всё в одном файле для отправки пользователем.
 """
+
 import faulthandler
 import os
 import sys
@@ -10,7 +11,7 @@ import threading
 import time
 
 LOG_NAME = "app.log"
-_log_file = None   # держим ссылку, чтобы файл не закрылся сборщиком
+_log_file = None  # держим ссылку, чтобы файл не закрылся сборщиком
 
 # Подробный лог (verbose) — полный текст OCR/переводов без обрезки.
 # Выставляется в True из AppController после загрузки settings (main.py).
@@ -22,7 +23,9 @@ def set_verbose(enabled: bool):
     """Включить/выключить verbose-логирование (вызывается из AppController)."""
     global VERBOSE
     VERBOSE = bool(enabled)
-    print(f"[log] verbose-режим: {'ВКЛ — полный лог' if VERBOSE else 'выкл — короткий лог'}")
+    print(
+        f"[log] verbose-режим: {'ВКЛ — полный лог' if VERBOSE else 'выкл — короткий лог'}"
+    )
 
 
 def vlog(*args, **kwargs):
@@ -52,10 +55,10 @@ def setup_logging(app_dir: str):
     class _Tee:
         def __init__(self, *streams):
             self._streams = streams
-            self._lock = threading.Lock() # Добавляем мьютекс
+            self._lock = threading.Lock()  # Добавляем мьютекс
 
         def write(self, data):
-            with self._lock: # Блокируем при записи
+            with self._lock:  # Блокируем при записи
                 for s in self._streams:
                     try:
                         s.write(data)
@@ -64,7 +67,7 @@ def setup_logging(app_dir: str):
             return len(data)
 
         def flush(self):
-            with self._lock: # Блокируем при сбросе буфера
+            with self._lock:  # Блокируем при сбросе буфера
                 for s in self._streams:
                     try:
                         s.flush()
@@ -90,12 +93,13 @@ def setup_logging(app_dir: str):
 
     print(f"=== ScreenTale, запуск {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
 
+
 def _rotate_logs(app_dir: str, max_backups: int = 2):
     """Сдвигает старые логи: app.log -> app_1.log -> app_2.log (сохраняя расширение .log)."""
     base_name, ext = os.path.splitext(LOG_NAME)  # 'app' и '.log'
 
     for i in range(max_backups, 0, -1):
-        src_name = f"{base_name}_{i-1}{ext}" if i > 1 else LOG_NAME
+        src_name = f"{base_name}_{i - 1}{ext}" if i > 1 else LOG_NAME
         src = os.path.join(app_dir, src_name)
         dst = os.path.join(app_dir, f"{base_name}_{i}{ext}")
 

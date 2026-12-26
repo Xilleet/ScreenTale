@@ -1,5 +1,6 @@
 """Глобальные хоткеи Windows: RegisterHotKey + QAbstractNativeEventFilter.
 Не требует прав администратора и не вмешивается в ввод (в отличие от keyboard)."""
+
 import sys
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QObject, Signal
@@ -8,6 +9,7 @@ from PySide6.QtWidgets import QApplication
 if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
+
     user32 = ctypes.windll.user32
 else:
     user32 = None
@@ -40,8 +42,8 @@ class HotkeyManager(QObject):
 
     def __init__(self):
         super().__init__()
-        self._bindings = {}   # action -> (id, mods, vk)
-        self._by_id = {}      # id -> action
+        self._bindings = {}  # action -> (id, mods, vk)
+        self._by_id = {}  # id -> action
         self._next_id = 1
         self._filter = _NativeFilter(self)
         QApplication.instance().installNativeEventFilter(self._filter)
@@ -66,8 +68,10 @@ class HotkeyManager(QObject):
 
     def apply_all(self, hotkey_settings: dict) -> dict:
         """Применить словарь из SettingsManager: {action: {label, mods, vk}}."""
-        return {action: self.register(action, hk["mods"], hk["vk"])
-                for action, hk in hotkey_settings.items()}
+        return {
+            action: self.register(action, hk["mods"], hk["vk"])
+            for action, hk in hotkey_settings.items()
+        }
 
     def _on_wm_hotkey(self, hotkey_id):
         action = self._by_id.get(hotkey_id)

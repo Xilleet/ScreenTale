@@ -14,6 +14,7 @@ from PySide6.QtCore import QRect
 @pytest.fixture
 def inplace_canvas(qapp):
     from frontend.inplace_canvas import InPlaceCanvas
+
     canvas = InPlaceCanvas()
     yield canvas
     canvas.deleteLater()
@@ -23,6 +24,7 @@ def inplace_canvas(qapp):
 def test_cluster_near_lines_merge(qapp):
     """Две строки одного абзаца (близко по Y, выровнены по X) → 1 кластер."""
     from frontend.inplace_canvas import cluster_lines
+
     blocks = [
         {"text": "Line 1", "rect": (100, 200, 300, 25)},
         {"text": "Line 2", "rect": (100, 230, 320, 25)},  # зазор 5px (близко)
@@ -35,6 +37,7 @@ def test_cluster_near_lines_merge(qapp):
 def test_cluster_distant_lines_separate(qapp):
     """Две строки из разных углов экрана → 2 кластера."""
     from frontend.inplace_canvas import cluster_lines
+
     blocks = [
         {"text": "Quest in top-left", "rect": (50, 50, 200, 30)},
         {"text": "Dialogue at bottom", "rect": (1200, 800, 500, 60)},  # далеко
@@ -46,6 +49,7 @@ def test_cluster_distant_lines_separate(qapp):
 def test_cluster_filters_single_char_noise(qapp):
     """Одиночные символы-артефакты OCR (i, e, o) — отбрасываются как шум."""
     from frontend.inplace_canvas import cluster_lines
+
     blocks = [
         {"text": "i", "rect": (10, 10, 5, 10)},  # шум
         {"text": "e", "rect": (20, 20, 5, 10)},  # шум
@@ -59,6 +63,7 @@ def test_cluster_filters_single_char_noise(qapp):
 def test_cluster_keeps_dialogue_punctuation(qapp):
     """Знаки диалога (! ? — -) НЕ должны отфильтровываться как шум."""
     from frontend.inplace_canvas import cluster_lines
+
     blocks = [
         {"text": "!", "rect": (10, 10, 5, 10)},
         {"text": "?", "rect": (20, 10, 5, 10)},
@@ -75,16 +80,17 @@ def test_cluster_keeps_dialogue_punctuation(qapp):
 def test_cluster_empty_input(qapp):
     """Пустой список блоков → пустой список кластеров."""
     from frontend.inplace_canvas import cluster_lines
+
     assert cluster_lines([]) == []
 
 
 def test_cluster_caps_at_12(qapp):
     """Если кластеров > 12, оставляем 12 самых длинных по тексту."""
     from frontend.inplace_canvas import cluster_lines
+
     # 15 блоков в разных углах (дальние друг от друга)
     blocks = [
-        {"text": f"text_{i:02d}", "rect": (i * 100, i * 100, 80, 25)}
-        for i in range(15)
+        {"text": f"text_{i:02d}", "rect": (i * 100, i * 100, 80, 25)} for i in range(15)
     ]
     clusters = cluster_lines(blocks)
     assert len(clusters) <= 12, f"должно быть <=12 кластеров, получено {len(clusters)}"
@@ -103,22 +109,23 @@ def test_find_optimal_font_size_fits(qapp):
 
     # Проверяем, что кегль действительно влезает
     metrics = QFontMetrics(QFont("Segoe UI", f_size, QFont.Weight.Bold))
-    rect = metrics.boundingRect(QRect(0, 0, max_w, 0),
-                                 Qt.TextFlag.TextWordWrap, text)
-    assert rect.height() <= max_h, \
+    rect = metrics.boundingRect(QRect(0, 0, max_w, 0), Qt.TextFlag.TextWordWrap, text)
+    assert rect.height() <= max_h, (
         f"высота {rect.height()} > {max_h} при кегле {f_size}"
-    assert rect.width() <= max_w, \
-        f"ширина {rect.width()} > {max_w} при кегле {f_size}"
+    )
+    assert rect.width() <= max_w, f"ширина {rect.width()} > {max_w} при кегле {f_size}"
 
 
 def test_find_optimal_font_size_min_floor(qapp):
-    """Если текст не влезает даже при min_sz — возвращаем min_sz.
-    """
+    """Если текст не влезает даже при min_sz — возвращаем min_sz."""
     from frontend.inplace_canvas import find_optimal_font_size
+
     # Очень длинный текст в маленькую рамку
     text = "A" * 1000
     f_size = find_optimal_font_size(text, max_w=50, max_h=20, min_sz=9, max_sz=40)
-    assert f_size == 9, f"при невозможной посадке должен вернуться min_sz, получено {f_size}"
+    assert f_size == 9, (
+        f"при невозможной посадке должен вернуться min_sz, получено {f_size}"
+    )
 
 
 def test_inplace_block_text_opacity_field(inplace_canvas):

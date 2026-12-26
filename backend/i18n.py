@@ -1,4 +1,5 @@
 """Модуль мультиязычности интерфейса (i18n) для ScreenTale."""
+
 import json
 import os
 import sys
@@ -24,11 +25,13 @@ def get_locales_dir() -> str:
     os.makedirs(d, exist_ok=True)
     return d
 
+
 def detect_system_ui_lang() -> str:
     """Определяет язык интерфейса Windows."""
     if sys.platform == "win32":
         try:
             import ctypes
+
             # GetUserDefaultUILanguage возвращает первичный язык (Primary Language ID)
             lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF
             # 0x19 = Русский, 0x22 = Украинский, 0x23 = Белорусский
@@ -52,7 +55,9 @@ def get_available_ui_languages() -> list[tuple[str, str]]:
                 if code not in existing_codes:
                     # Пытаемся прочитать красивое название языка из JSON
                     try:
-                        with open(os.path.join(locales_dir, f), "r", encoding="utf-8") as jf:
+                        with open(
+                            os.path.join(locales_dir, f), "r", encoding="utf-8"
+                        ) as jf:
                             data = json.load(jf)
                             name = data.get("_language_name", code.upper())
                             langs.append((code, name))
@@ -89,7 +94,9 @@ def load_locale(lang_code: str):
             # По конвенции logging_setup print() = короткое, vlog() = полное.
             # Оставляем только print(): на старте load_locale выполняется ДО
             # set_verbose (main.py:187 vs :220), так что vlog всё равно no-op.
-            print(f"[i18n] Загружен язык интерфейса: {lang_code} (строк: {len(_translations)})")
+            print(
+                f"[i18n] Загружен язык интерфейса: {lang_code} (строк: {len(_translations)})"
+            )
             return
         except Exception as e:
             vlog(f"[i18n] Ошибка чтения {target_file}: {e}")
