@@ -1,4 +1,5 @@
 """Системный трекер окон Windows: умная фильтрация игр (в стиле Discord/OBS) и геометрия DWM."""
+
 import ctypes
 import os
 import sys
@@ -30,6 +31,7 @@ class _RECT(ctypes.Structure):
         ("bottom", ctypes.c_long),
     ]
 
+
 # Чёрный список системных утилит, фоновых хостов и консолей
 SYSTEM_EXCLUDES = {
     # Проводник и системные оболочки Windows 10/11
@@ -52,8 +54,8 @@ SYSTEM_EXCLUDES = {
     "rtss.exe",
     "gamebar.exe",
     "gamebarft.exe",
-    "microsoft.xboxgamingoverlay.exe",   # новое имя Xbox Game Bar
-    "microsoft.xboxgamebar.exe",          # альтернативное имя
+    "microsoft.xboxgamingoverlay.exe",  # новое имя Xbox Game Bar
+    "microsoft.xboxgamebar.exe",  # альтернативное имя
     # Браузеры — обычно не нужны как «игры»
     "chrome.exe",
     "firefox.exe",
@@ -112,8 +114,10 @@ def get_window_exe_path(hwnd: int) -> str:
         if h_process:
             kernel32.CloseHandle(h_process)
 
+
 def get_window_exact_rect(hwnd: int) -> QRect | None:
-    """Возвращает точные видимые пиксели окна через DWM (отсекая системные тени Windows 10/11)."""
+    """Возвращает точные видимые границы окна через DWM в ФИЗИЧЕСКИХ пикселях
+    (отсекая системные тени Windows 10/11)."""
     if not dwmapi:
         return None
     try:
@@ -128,6 +132,56 @@ def get_window_exact_rect(hwnd: int) -> QRect | None:
     except Exception:
         pass
     return None
+
+
+def get_window_dpi_scale(hwnd: int) -> float:
+    """Возвращает реальный масштаб DPI монитора, на котором находится окно hwnd.
+
+    Использует GetDpiForMonitor (а не GetDpiForWindow), чтобы корректно
+    определять скейл даже для старых DPI-unaware игр на HiDPI-мониторах.
+    """
+    if user32 and hwnd:
+        try:
+            MONITOR_DEFAULTTONEAREST = 2
+            MDT_EFFECTIVE_DPI = 0
+
+            user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.MonitorFromWindow.restype = wintypes.HMONITOR
+            hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                shcore = ctypes.windll.shcore
+                shcore.GetDpiForMonitor.argtypes = [
+                    wintypes.HMONITOR,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint),
+                    ctypes.POINTER(ctypes.c_uint),
+                ]
+                shcore.GetDpiForMonitor.restype = ctypes.c_long
+                dpi_x = ctypes.c_uint(0)
+                dpi_y = ctypes.c_uint(0)
+                if (
+                    shcore.GetDpiForMonitor(
+                        hmon,
+                        MDT_EFFECTIVE_DPI,
+                        ctypes.byref(dpi_x),
+                        ctypes.byref(dpi_y),
+                    )
+                    == 0
+                    and dpi_x.value > 0
+                ):
+                    return dpi_x.value / 96.0
+        except Exception:
+            pass
+
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            return float(screen.devicePixelRatio())
+    except Exception:
+        pass
+    return 1.0
 
 
 def get_running_games() -> list[WindowInfo]:
@@ -155,7 +209,10 @@ def get_running_games() -> list[WindowInfo]:
         if dwmapi:
             cloaked = wintypes.DWORD(0)
             if (
-                dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0
+                dwmapi.DwmGetWindowAttribute(
+                    hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+                )
+                == 0
                 and cloaked.value != 0
             ):
                 return True
@@ -182,7 +239,11 @@ def get_running_games() -> list[WindowInfo]:
         if not rect or rect.width() < 160 or rect.height() < 160:
             return True
 
-        raw_results.append(WindowInfo(hwnd=hwnd, title=title, exe_name=exe, exe_path=exe_path, rect=rect))
+        raw_results.append(
+            WindowInfo(
+                hwnd=hwnd, title=title, exe_name=exe, exe_path=exe_path, rect=rect
+            )
+        )
         return True
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
@@ -227,6 +288,7 @@ def get_active_window() -> WindowInfo | None:
         if rect is None:
             try:
                 from PySide6.QtGui import QGuiApplication
+
                 screen = QGuiApplication.primaryScreen()
                 if screen is not None:
                     g = screen.geometry()
@@ -236,7 +298,9 @@ def get_active_window() -> WindowInfo | None:
             except Exception:
                 rect = QRect(0, 0, 1920, 1080)
 
-        return WindowInfo(hwnd=hwnd, title=title, exe_name=exe, exe_path=exe_path, rect=rect)
+        return WindowInfo(
+            hwnd=hwnd, title=title, exe_name=exe, exe_path=exe_path, rect=rect
+        )
 
     except Exception:
         return None

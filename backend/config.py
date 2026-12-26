@@ -1,4 +1,5 @@
 """Настройки приложения"""
+
 import copy
 import json
 import os
@@ -19,27 +20,29 @@ def get_app_dir() -> str:
     # __file__ = <проект>/backend/config.py -> два dirname = корень проекта
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
 def get_data_dir() -> str:
     """Папка для всех пользовательских данных (кэш, логи, настройки)."""
     d = os.path.join(get_app_dir(), "data")
     os.makedirs(d, exist_ok=True)
     return d
 
+
 CONFIG_PATH = os.path.join(get_data_dir(), "config.json")
 
 DEFAULTS = {
     "font_size": 14,
-    "theme": "dark",     
-    "frame_opacity": 0.78,   # прозрачность подложки окна перевода (0.0..1.0)
-    "text_opacity": 1.0,     # прозрачность самого текста (0.0..1.0)
+    "theme": "dark",
+    "frame_opacity": 0.78,  # прозрачность подложки окна перевода (0.0..1.0)
+    "text_opacity": 1.0,  # прозрачность самого текста (0.0..1.0)
     "adaptive_opacity": False,  # авто-подстройка прозрачности подложки под фон (chat-режим)
-    "src_lang": "en", # Исходный язык текста на экране
-    "dst_lang": "ru", # Целевой язык перевода
+    "src_lang": "en",  # Исходный язык текста на экране
+    "dst_lang": "ru",  # Целевой язык перевода
     "recent_pairs": [["en", "ru"], ["ja", "ru"], ["zh", "ru"], ["ko", "ru"]],
-    "ocr_engine": "windows",    # windows | rapidocr | easyocr
+    "ocr_engine": "windows",  # windows | rapidocr | easyocr
     "ocr_direction": "horizontal",  # horizontal | vertical (Tategaki)
-    "translator": "google",     # google | mymemory | opus | nllb | qwen
-    "selected_gguf": "",        # имя выбранного .gguf файла в data/models
+    "translator": "google",  # google | mymemory | opus | nllb | qwen
+    "selected_gguf": "",  # имя выбранного .gguf файла в data/models
     "gpu": True,
     "auto_copy": True,
     "auto_delay_ms": 800,
@@ -51,16 +54,17 @@ DEFAULTS = {
     # is_first_run (по факту существования config.json), что делает этот ключ
     # мёртвой схемой.
     "streamer_mode": False,
+    "inplace_mouse_actions": True,  # глобальный ПКМ/СКМ в In-Place, пока видны плашки
     "ui_lang": "auto",  # auto | en | ru (или любой код из locales/)
     "hotkeys": {
         # mods — флаги RegisterHotKey, vk — виртуальный код Windows
-        "single":        {"label": "Alt+Q",  "mods": 0x0001, "vk": 0x51},
-        "auto":          {"label": "Alt+W",  "mods": 0x0001, "vk": 0x57},
-        "pause":         {"label": "Alt+P",  "mods": 0x0001, "vk": 0x50},
+        "single": {"label": "Alt+Q", "mods": 0x0001, "vk": 0x51},
+        "auto": {"label": "Alt+W", "mods": 0x0001, "vk": 0x57},
+        "pause": {"label": "Alt+P", "mods": 0x0001, "vk": 0x50},
         "toggle_window": {"label": "Ctrl+`", "mods": 0x0002, "vk": 0xC0},
-        "stop":          {"label": "Alt+C",  "mods": 0x0001, "vk": 0x43},
-        "clear":         {"label": "Alt+X",  "mods": 0x0001, "vk": 0x58},
-        "ghost":         {"label": "Alt+G",  "mods": 0x0001, "vk": 0x47},
+        "stop": {"label": "Alt+C", "mods": 0x0001, "vk": 0x43},
+        "clear": {"label": "Alt+X", "mods": 0x0001, "vk": 0x58},
+        "ghost": {"label": "Alt+G", "mods": 0x0001, "vk": 0x47},
     },
 }
 
@@ -83,19 +87,19 @@ class SettingsManager(QObject):
         super().__init__()
         self._values = copy.deepcopy(DEFAULTS)
         self._first_run = not os.path.exists(CONFIG_PATH)
-        
+
         # ДОБАВЛЕНО: Таймер отложенного сохранения (debounce)
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(500)  # Сохраняем не чаще, чем раз в полсекунды
         self._save_timer.timeout.connect(self._do_save)
-        
+
         self._load()
 
     @property
-    def is_first_run(self) -> bool:                        
+    def is_first_run(self) -> bool:
         return self._first_run
-        
+
     def get(self, key, default=None):
         return self._values.get(key, default)
 
@@ -119,7 +123,9 @@ class SettingsManager(QObject):
     def reset_defaults(self, keys=None):
         # Всегда эмитим changed, даже если значение совпало — иначе UI не
         # обновится при нажатии "Вернуть стандартные" (set() с тем же значением no-op).
-        target_keys = list(keys or DEFAULTS.keys())
+        target_keys = list(DEFAULTS.keys()) if keys is None else list(keys)
+        if not target_keys:
+            return
         for key in target_keys:
             self._values[key] = copy.deepcopy(DEFAULTS[key])
         self.save()
@@ -163,13 +169,29 @@ class SettingsManager(QObject):
         # обновления возвращается после каждого перезапуска.
         # welcome_completed убран из allowlist — ключ удалён из DEFAULTS (C3),
         # а старые config.json с этим ключом просто игнорируются.
-        for key in ("theme", "font_size", "frame_opacity", "text_opacity",
-                    "adaptive_opacity",
-                    "gpu", "auto_copy", "auto_delay_ms", "verbose_log",
-                    "ocr_engine", "ocr_direction",
-                    "selected_gguf", "src_lang", "dst_lang", "recent_pairs",
-                    "cpu_threads", "streamer_mode", "ui_lang", "overlay_mode",
-                    "update_snooze_until"):
+        for key in (
+            "theme",
+            "font_size",
+            "frame_opacity",
+            "text_opacity",
+            "adaptive_opacity",
+            "gpu",
+            "auto_copy",
+            "auto_delay_ms",
+            "verbose_log",
+            "ocr_engine",
+            "ocr_direction",
+            "selected_gguf",
+            "src_lang",
+            "dst_lang",
+            "recent_pairs",
+            "cpu_threads",
+            "streamer_mode",
+            "inplace_mouse_actions",
+            "ui_lang",
+            "overlay_mode",
+            "update_snooze_until",
+        ):
             if key in data:
                 self._values[key] = data[key]
 
@@ -189,7 +211,7 @@ class SettingsManager(QObject):
         """Устанавливает языковую пару и обновляет историю недавних (MRU)."""
         if not src or not dst:
             return
-            
+
         # Обновляем словарь без триггера индивидуальных сигналов
         self._values["src_lang"] = src
         self._values["dst_lang"] = dst
@@ -202,7 +224,7 @@ class SettingsManager(QObject):
         recents.insert(0, pair)
 
         self._values["recent_pairs"] = recents[:5]
-        
+
         # Сохраняем и испускаем ОДИН общий сигнал
         self.save()
         self.changed.emit("language_pair", (src, dst))

@@ -1,11 +1,22 @@
 """Окно перевода и независимый парящий мини-тулбар управления с кастомными иконками."""
+
 import os
 import re
 import sys
 from ctypes import wintypes
 
 from PIL import ImageGrab
-from PySide6.QtCore import QPoint, QPropertyAnimation, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -44,18 +55,51 @@ STATUS_AUTO_RESET_ERR_MS = 3000
 
 # Параметры адаптивной прозрачности подложки (chat-режим).
 # См. sample_surrounding_luminance / map_luminance_to_opacity ниже.
-ADAPT_SAMPLE_DEBOUNCE_MS = 150   # задержка замера после move/resize (дребезг)
-ADAPT_POLL_INTERVAL_MS = 2500    # периодический пересчёт для неподвижного окна
-ADAPT_SAMPLE_MARGIN = 14         # отступ точек замера НАРУЖУ от углов рамки (за тенью)
-ADAPT_OPACITY_CEILING = 0.92     # потолок прозрачности подложки на белом фоне
+ADAPT_SAMPLE_DEBOUNCE_MS = 150  # задержка замера после move/resize (дребезг)
+ADAPT_POLL_INTERVAL_MS = 2500  # периодический пересчёт для неподвижного окна
+ADAPT_SAMPLE_MARGIN = 14  # отступ точек замера НАРУЖУ от углов рамки (за тенью)
+ADAPT_OPACITY_CEILING = 0.92  # потолок прозрачности подложки на белом фоне
 
 
-def sample_surrounding_luminance(frame_rect: QRect,
-                                 margin: int = ADAPT_SAMPLE_MARGIN) -> float:
+def _get_rect_scale(rect: QRect) -> float:
+    """Возвращает devicePixelRatio монитора под логическим rect."""
+    try:
+        app = QApplication.instance()
+        if not app:
+            return 1.0
+        screen = app.screenAt(rect.center()) or app.primaryScreen()
+        if screen is not None:
+            return float(screen.devicePixelRatio())
+    except Exception:
+        pass
+    return 1.0
+
+
+class _AdaptSampleTask(QRunnable):
+    """Фоновый замер яркости фона вокруг окна (не блокирует GUI-поток)."""
+
+    def __init__(self, seq: int, frame_rect: QRect, scale: float, report_ready):
+        super().__init__()
+        self._seq = seq
+        self._rect = QRect(frame_rect)
+        self._scale = float(scale)
+        self._report_ready = report_ready
+
+    def run(self):
+        lum = sample_surrounding_luminance(self._rect, scale=self._scale)
+        try:
+            self._report_ready(self._seq, lum)
+        except RuntimeError:
+            pass
+
+
+def sample_surrounding_luminance(
+    frame_rect: QRect, margin: int = ADAPT_SAMPLE_MARGIN, scale: float | None = None
+) -> float:
     """Замер яркости фона ВОКРУГ окна перевода (адаптивная прозрачность, chat).
 
     Аналог inplace-функции sample_background_color (которая меряет 4 угла
-    ВНУТРИ плашки, чтобы слиться с фоном — «Хамелеон»), но с обратной семантикой:
+    ВНУТРИ плашки, чтобы слиться с фоном), но с обратной семантикой:
     здесь 4 точки меряются СНАРУЖИ рамки — на `margin` px по диагонали от её
     углов, за пределами тени (SHADOW_MARGIN = 10), чтобы оценить именно фон,
     на котором лежит окно, а не само окно.
@@ -69,7 +113,7 @@ def sample_surrounding_luminance(frame_rect: QRect,
         y0 = frame_rect.top()
         x1 = frame_rect.right()
         y1 = frame_rect.bottom()
-        # 4 точки по диагонали наружу от углов видимой рамки
+        # 4 точки по диагонали наружу от углов видимой рамки (логические px)
         pts = [
             (x0 - margin, y0 - margin),
             (x1 + margin, y0 - margin),
@@ -82,13 +126,23 @@ def sample_surrounding_luminance(frame_rect: QRect,
         gy1 = max(p[1] for p in pts) + 2
         if gx1 - gx0 < 4 or gy1 - gy0 < 4:
             return -1.0
-        crop = ImageGrab.grab(bbox=(gx0, gy0, gx1, gy1), all_screens=True)
+        # ImageGrab работает в физических пикселях — масштабируем bbox и точки.
+        # Из фонового потока scale передаётся заранее (вычисленным в GUI-потоке).
+        if scale is None:
+            scale = _get_rect_scale(frame_rect)
+        pgx0 = int(gx0 * scale)
+        pgy0 = int(gy0 * scale)
+        pgx1 = int(gx1 * scale)
+        pgy1 = int(gy1 * scale)
+        if pgx1 - pgx0 < 4 or pgy1 - pgy0 < 4:
+            return -1.0
+        crop = ImageGrab.grab(bbox=(pgx0, pgy0, pgx1, pgy1), all_screens=True)
         cw, ch = crop.size
         lum_sum = 0.0
         for px, py in pts:
-            # Точка может оказаться off-screen на краю монитора — климпим в кроп.
-            lx = max(0, min(cw - 1, px - gx0))
-            ly = max(0, min(ch - 1, py - gy0))
+            # Переводим логическую точку в физическую, затем в координаты кропа.
+            lx = max(0, min(cw - 1, int(px * scale) - pgx0))
+            ly = max(0, min(ch - 1, int(py * scale) - pgy0))
             r, g, b = crop.getpixel((lx, ly))[:3]
             # Воспринимаемая яркость (Rec.601), не наивное среднее
             lum_sum += 0.299 * r + 0.587 * g + 0.114 * b
@@ -97,8 +151,9 @@ def sample_surrounding_luminance(frame_rect: QRect,
         return -1.0
 
 
-def map_luminance_to_opacity(luminance: float, base: float,
-                             ceiling: float = ADAPT_OPACITY_CEILING) -> float:
+def map_luminance_to_opacity(
+    luminance: float, base: float, ceiling: float = ADAPT_OPACITY_CEILING
+) -> float:
     """Линейное отображение яркости фона (0..255) в прозрачность подложки.
 
     Контракт (запрос пользователя):
@@ -158,7 +213,9 @@ class _GripButton(QPushButton):
 
     def mouseMoveEvent(self, event):
         if self._drag_start and (event.buttons() & Qt.MouseButton.LeftButton):
-            delta = (event.globalPosition().toPoint() - self._drag_start).manhattanLength()
+            delta = (
+                event.globalPosition().toPoint() - self._drag_start
+            ).manhattanLength()
             if delta > 3:
                 self._is_dragging = True
                 self.toolbar.undock()
@@ -367,7 +424,11 @@ class FloatingToolbar(QFrame):
     def set_pause_active(self, paused: bool):
         icon_name = "play_64.png" if paused else "pause_64.png"
         self.btn_pause.setIcon(_load_ui_icon(icon_name))
-        self.btn_pause.setToolTip("Продолжить авто-перевод (Alt+P)" if paused else "Пауза авто-перевода (Alt+P)")
+        self.btn_pause.setToolTip(
+            "Продолжить авто-перевод (Alt+P)"
+            if paused
+            else "Пауза авто-перевода (Alt+P)"
+        )
         self.btn_pause.setProperty("active", bool(paused))
         self.btn_pause.style().unpolish(self.btn_pause)
         self.btn_pause.style().polish(self.btn_pause)
@@ -496,6 +557,7 @@ class FloatingToolbar(QFrame):
 
     def _show_lang_menu(self):
         import time
+
         """Всплывающее меню с недавними парами (MRU)."""
         # Защита от двойного клика (закрытия-открытия меню)
         if time.time() - getattr(self, "_menu_last_closed", 0) < 0.2:
@@ -506,8 +568,12 @@ class FloatingToolbar(QFrame):
         cur_dst = getattr(self, "_cur_dst", "ru")
 
         # 1. Быстрая смена мест
-        act_swap = menu.addAction(f"⇄ Поменять местами ({cur_dst.upper()} ➔ {cur_src.upper()})")
-        act_swap.triggered.connect(lambda: self.lang_pair_clicked.emit(cur_dst, cur_src))
+        act_swap = menu.addAction(
+            f"⇄ Поменять местами ({cur_dst.upper()} ➔ {cur_src.upper()})"
+        )
+        act_swap.triggered.connect(
+            lambda: self.lang_pair_clicked.emit(cur_dst, cur_src)
+        )
         menu.addSeparator()
 
         # 2. Недавние пары из настроек
@@ -522,13 +588,17 @@ class FloatingToolbar(QFrame):
         for pair in recents:
             if len(pair) == 2:
                 s, d = pair[0], pair[1]
-                is_active = (s == cur_src and d == cur_dst)
+                is_active = s == cur_src and d == cur_dst
                 prefix = "✓ " if is_active else "   "
                 act = menu.addAction(f"{prefix}{format_pair_menu_item(s, d)}")
                 if is_active:
                     act.setEnabled(False)
                 else:
-                    act.triggered.connect(lambda _=False, src=s, dst=d: self.lang_pair_clicked.emit(src, dst))
+                    act.triggered.connect(
+                        lambda _=False, src=s, dst=d: self.lang_pair_clicked.emit(
+                            src, dst
+                        )
+                    )
 
         menu.addSeparator()
         act_settings = menu.addAction("Все языки (Настройки)")
@@ -539,9 +609,11 @@ class FloatingToolbar(QFrame):
         btn_pos = self.btn_lang.mapToGlobal(QPoint(0, 0))
         x = btn_pos.x() + self.btn_lang.width() - menu_width
         y = btn_pos.y() + self.btn_lang.height() + 4
-        
+
         # Сохраняем точное время закрытия меню
-        menu.aboutToHide.connect(lambda: setattr(self, "_menu_last_closed", time.time()))
+        menu.aboutToHide.connect(
+            lambda: setattr(self, "_menu_last_closed", time.time())
+        )
         menu.exec(QPoint(x, y))
 
 
@@ -629,11 +701,16 @@ class _NoticeToast(QLabel):
         self._hide_timer.timeout.connect(self._fade_out)
 
     def show_notice(self, text, ms=NOTICE_TOAST_MS):
+        # Сбрасываем ограничения от предыдущего длинного тоста
+        # (setFixedWidth фиксирует и min, и max width).
+        self.setMinimumWidth(0)
+        self.setMaximumWidth(16777215)  # QWIDGETSIZE_MAX
+        self.setWordWrap(False)
         self.setText(text)
         self.adjustSize()
         parent = self.parentWidget()
         if parent:
-            max_w = parent.width() - 2 * SHADOW_MARGIN - 20
+            max_w = max(1, parent.width() - 2 * SHADOW_MARGIN - 20)
             if self.width() > max_w:
                 self.setFixedWidth(max_w)
                 self.setWordWrap(True)
@@ -666,6 +743,7 @@ class TranslateWindow(QWidget):
     pause_requested = Signal()
     stop_requested = Signal()
     clear_requested = Signal()
+    _adapt_sample_ready = Signal(int, float)
 
     def __init__(self, settings):
         super().__init__()
@@ -686,7 +764,9 @@ class TranslateWindow(QWidget):
         self._ghost_mode = False
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN)
+        outer.setContentsMargins(
+            SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN, SHADOW_MARGIN
+        )
         outer.setSpacing(0)
 
         self.border_frame = QFrame()
@@ -694,7 +774,7 @@ class TranslateWindow(QWidget):
         self.border_frame.setMinimumSize(0, 0)
         # Цвет подложки задаётся динамически в update_frame_opacity через rgba()
         # (QSS нельзя комбинировать с QGraphicsEffect — shadow упадёт).
-        self._frame_bg = (22, 22, 26)   # базовый RGB подложки
+        self._frame_bg = (22, 22, 26)  # базовый RGB подложки
         self._frame_border = (255, 255, 255, 36)  # 0.14 * 255 ≈ 36
         self.border_frame.setStyleSheet(self._build_frame_qss(0.78))
         shadow = QGraphicsDropShadowEffect(self)
@@ -758,7 +838,6 @@ class TranslateWindow(QWidget):
         self.toolbar.clear_clicked.connect(self.clear_requested.emit)
         self.toolbar.ghost_clicked.connect(self.toggle_ghost_mode)
 
-        
         self._font_size = int(settings.get("font_size", 14))
 
         # --- Адаптивная прозрачность подложки (chat-режим) ---
@@ -769,8 +848,11 @@ class TranslateWindow(QWidget):
         # map_luminance_to_opacity выше и запрос пользователя про замер «по углам».
         self._frame_opacity_base = float(settings.get("frame_opacity", 0.78))
         self._adaptive_on = bool(settings.get("adaptive_opacity", False))
-        self._adaptive_eff_alpha = None     # alpha, пересчитанная по замеру (или None)
-        self._last_luminance = None         # кэш яркости для мгновенного re-map
+        self._adapt_eff_alpha = None  # alpha, пересчитанная по замеру (или None)
+        self._last_luminance = None  # кэш яркости для мгновенного re-map
+        self._adapt_seq = 0
+        self._adapt_sampling = False
+        self._adapt_sample_ready.connect(self._on_adapt_sample_ready)
         self._adapt_debounce = QTimer(self)
         self._adapt_debounce.setSingleShot(True)
         self._adapt_debounce.setInterval(ADAPT_SAMPLE_DEBOUNCE_MS)
@@ -794,7 +876,7 @@ class TranslateWindow(QWidget):
         if self.isHidden() or self.force_hidden:
             global_pos = self.pos() + QPoint(SHADOW_MARGIN, SHADOW_MARGIN)
             return QRect(global_pos, self.border_frame.size())
-            
+
         top_left = self.border_frame.mapToGlobal(QPoint(0, 0))
         return QRect(top_left, self.border_frame.size())
 
@@ -906,7 +988,7 @@ class TranslateWindow(QWidget):
         cursor.select(QTextCursor.SelectionType.Document)
         fmt = QTextCharFormat()
         fmt.setFont(self._current_font)
-            
+
         cursor.mergeCharFormat(fmt)
 
     def _build_frame_qss(self, alpha: float) -> str:
@@ -955,11 +1037,15 @@ class TranslateWindow(QWidget):
 
     def _apply_effective_opacity(self):
         """Перестраивает QSS подложки под актуальную (возможно адаптированную) alpha."""
-        self.border_frame.setStyleSheet(self._build_frame_qss(self._effective_opacity()))
+        self.border_frame.setStyleSheet(
+            self._build_frame_qss(self._effective_opacity())
+        )
 
     def _set_adaptive_enabled(self, enabled: bool):
         """Включает/выключает адаптивную прозрачность на лету."""
         self._adaptive_on = bool(enabled)
+        self._adapt_seq += 1
+        self._adapt_sampling = False
         if self._adaptive_on:
             # Сбрасываем кэш — заставляем сделать свежий замер с текущего base
             self._adaptive_eff_alpha = None
@@ -982,17 +1068,40 @@ class TranslateWindow(QWidget):
         self._adapt_debounce.start()
 
     def _do_adapt_sample(self):
-        """Замеряет яркость фона вокруг окна и пере-применяет адаптированную alpha."""
+        """Запускает фоновый замер яркости фона вокруг окна (не блокирует GUI)."""
         if not self._adaptive_on or not self.isVisible() or self._is_paused:
             return
-        lum = sample_surrounding_luminance(self.get_card_screen_rect())
+        if self._adapt_sampling:
+            return
+        card_rect = self.get_card_screen_rect()
+        scale = _get_rect_scale(card_rect)
+        self._adapt_seq += 1
+        self._adapt_sampling = True
+        task = _AdaptSampleTask(
+            self._adapt_seq, card_rect, scale, self._adapt_sample_ready.emit
+        )
+        QThreadPool.globalInstance().start(task)
+
+    def _on_adapt_sample_ready(self, seq: int, lum: float):
+        """Слот GUI-потока: применяет результат фонового замера яркости."""
+        if seq == self._adapt_seq:
+            self._adapt_sampling = False
+        if (
+            not self._adaptive_on
+            or not self.isVisible()
+            or self._is_paused
+            or seq != self._adapt_seq
+        ):
+            return
         if lum < 0:
             # Замер не удался (не-win32 / точки off-screen) — оставляем base, не падаем.
             self._adaptive_eff_alpha = None
             self._apply_effective_opacity()
             return
         self._last_luminance = lum
-        self._adaptive_eff_alpha = map_luminance_to_opacity(lum, self._frame_opacity_base)
+        self._adaptive_eff_alpha = map_luminance_to_opacity(
+            lum, self._frame_opacity_base
+        )
         self._apply_effective_opacity()
 
     def update_text_opacity(self, value: float):
@@ -1089,7 +1198,11 @@ class TranslateWindow(QWidget):
         return self._ghost_mode
 
     def nativeEvent(self, eventType, message):
-        if eventType == b"windows_generic_MSG" and getattr(self, "_ghost_mode", False) and sys.platform == "win32":
+        if (
+            eventType == b"windows_generic_MSG"
+            and getattr(self, "_ghost_mode", False)
+            and sys.platform == "win32"
+        ):
             msg = wintypes.MSG.from_address(int(message))
             if msg.message == 0x0084:
                 return True, -1
@@ -1186,8 +1299,14 @@ class TranslateWindow(QWidget):
         self._history.append((time_str, body_str))
         if len(self._history) > MAX_HISTORY_LINES:
             self._history = self._history[-MAX_HISTORY_LINES:]
-
-        self._render_entry(time_str, body_str)
+            # Перерисовываем документ из _history, чтобы кэш и QTextDocument
+            # всегда содержали один и тот же набор записей.
+            self._reapply_text_opacity()
+            scroll_bar = self.text_widget.verticalScrollBar()
+            if scroll_bar:
+                scroll_bar.setValue(scroll_bar.maximum())
+        else:
+            self._render_entry(time_str, body_str)
 
         if x is not None and y is not None:
             raw_pos = QPoint(x + 20 - SHADOW_MARGIN, y + 20 - SHADOW_MARGIN)
@@ -1235,20 +1354,11 @@ class TranslateWindow(QWidget):
 
     def _cleanup_history(self):
         try:
-            doc = self.text_widget.document()
-            excess = doc.blockCount() - MAX_HISTORY_LINES
-            if excess > 0:
-                cursor = QTextCursor(doc)
-                cursor.beginEditBlock()  # <-- Группируем удаление в один кадр!
-                cursor.movePosition(QTextCursor.MoveOperation.Start)
-                for _ in range(excess):
-                    cursor.select(QTextCursor.SelectionType.BlockUnderCursor)
-                    cursor.removeSelectedText()
-                    cursor.deleteChar()
-                cursor.endEditBlock()
-            # Держим _history синхронным с обрезаемым документом
-            if hasattr(self, "_history") and len(self._history) > MAX_HISTORY_LINES:
+            if not hasattr(self, "_history"):
+                return
+            if len(self._history) > MAX_HISTORY_LINES:
                 self._history = self._history[-MAX_HISTORY_LINES:]
+                self._reapply_text_opacity()
         except Exception as _e:
             print(f"[warn] _cleanup_history: {_e}")
 

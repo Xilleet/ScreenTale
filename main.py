@@ -1,10 +1,12 @@
 """ScreenTale v0.5.0 — точка входа и контроллер приложения."""
+
 import ctypes
 import datetime
 import multiprocessing
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 from difflib import SequenceMatcher
@@ -81,12 +83,12 @@ os.makedirs(_local_hf, exist_ok=True)
 # Регрессия: см. tests/test_translation.py::test_is_target_script_*.
 _TARGET_SCRIPT_PATTERNS = {
     "ru": r"[а-яА-ЯёЁ]",
-    "uk": r"[а-яА-ЯёЁіїєґ]",          # укр. кириллица + і, ї, є, ґ
-    "be": r"[а-яА-ЯёЁіў]",            # бел. кириллица + і, ў
-    "ko": r"[\uac00-\ud7af]",         # Hangul
-    "ja": r"[\u3040-\u30ff\u4e00-\u9fff]",   # hiragana+katakana+CJK
-    "zh": r"[\u4e00-\u9fff]",        # CJK (упрощённый/традиционный)
-    "en": r"[a-zA-Z]",               # латиница (для направления *→en)
+    "uk": r"[а-яА-ЯёЁіїєґ]",  # укр. кириллица + і, ї, є, ґ
+    "be": r"[а-яА-ЯёЁіў]",  # бел. кириллица + і, ў
+    "ko": r"[\uac00-\ud7af]",  # Hangul
+    "ja": r"[\u3040-\u30ff\u4e00-\u9fff]",  # hiragana+katakana+CJK
+    "zh": r"[\u4e00-\u9fff]",  # CJK (упрощённый/традиционный)
+    "en": r"[a-zA-Z]",  # латиница (для направления *→en)
     "es": r"[a-zA-ZáéíóúñüÁÉÍÓÚÑÜ]",
     "pt": r"[a-zA-ZáâãàéêíóôõúçÁÂÃÀÉÊÍÓÔÕÚÇ]",
     "fr": r"[a-zA-ZàâäéèêëîïôöùûüçÀÂÄÉÈÊËÎÏÔÖÙÛÜÇ]",
@@ -119,10 +121,21 @@ def is_target_script(text: str, dst_lang: str) -> bool:
     matches = len(re.findall(pattern, clean))
     return (matches / len(clean)) >= 0.25
 
+
 class _OnlineTask(QRunnable):
     """Онлайн-перевод в пуле потоков; результаты — через сигналы контроллера."""
 
-    def __init__(self, engine, text, seq, report_ready, report_failed, src_lang="auto", dst_lang="ru"):
+    def __init__(
+        self,
+        engine,
+        text,
+        seq,
+        report_ready,
+        report_failed,
+        src_lang="auto",
+        dst_lang="ru",
+        cancel_event=None,
+    ):
         super().__init__()
         self.engine = engine
         self.text = text
@@ -131,26 +144,53 @@ class _OnlineTask(QRunnable):
         self._report_failed = report_failed
         self.src_lang = src_lang
         self.dst_lang = dst_lang
+        self._cancel_event = cancel_event
 
     def run(self):
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return
         try:
-            result = translate_online(self.engine, self.text, src_lang=self.src_lang, dst_lang=self.dst_lang)
-            self._report_ready(self.seq, result)
+            result = translate_online(
+                self.engine,
+                self.text,
+                src_lang=self.src_lang,
+                dst_lang=self.dst_lang,
+                cancel_event=self._cancel_event,
+            )
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                return
+            try:
+                self._report_ready(self.seq, result)
+            except RuntimeError:
+                pass
         except Exception as e:
-            self._report_failed(self.seq, self.engine, str(e))
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                return
+            try:
+                self._report_failed(self.seq, self.engine, str(e))
+            except RuntimeError:
+                pass
 
-TRANSLATION_TIMEOUT_SEC = 15   # если seq ждёт дольше — пометить как «(нет перевода)»
+
+TRANSLATION_TIMEOUT_SEC = 15  # если seq ждёт дольше — пометить как «(нет перевода)»
+
 
 def _short(text, limit=180):
     """Ошибки в одну строку и без простыней."""
     text = " ".join(str(text).split())
     return text if len(text) <= limit else text[:limit] + "…"
 
-def parse_structured_translation(translated_text: str, expected_count: int) -> list[str]:
+
+def parse_structured_translation(
+    translated_text: str, expected_count: int
+) -> list[str]:
     """Разбирает ответ нейросети по тегам [1], [2] или переносам строк."""
     import re
+
     # Ищем блоки вида [1] ... [2] ...
-    matches = re.findall(r'\[(\d+)\]\s*(.*?)(?=(?:\[\d+\])|\Z)', translated_text, re.DOTALL)
+    matches = re.findall(
+        r"\[(\d+)\]\s*(.*?)(?=(?:\[\d+\])|\Z)", translated_text, re.DOTALL
+    )
     if matches:
         indexed = {}
         for idx_str, content in matches:
@@ -170,9 +210,10 @@ def parse_structured_translation(translated_text: str, expected_count: int) -> l
     # Если пришла одна строка — отдаем её первому бабблу
     return [translated_text] + [""] * (expected_count - 1)
 
+
 class AppController(QObject):
-    translation_ready = Signal(int, str)          # seq, текст
-    translation_failed = Signal(int, str, str)    # seq, engine, ошибка
+    translation_ready = Signal(int, str)  # seq, текст
+    translation_failed = Signal(int, str, str)  # seq, engine, ошибка
     update_available = Signal(dict)
 
     def __init__(self, app):
@@ -183,7 +224,9 @@ class AppController(QObject):
 
         # Инициализируем язык интерфейса
         saved_ui_lang = self.settings.get("ui_lang", "auto")
-        effective_lang = detect_system_ui_lang() if saved_ui_lang == "auto" else saved_ui_lang
+        effective_lang = (
+            detect_system_ui_lang() if saved_ui_lang == "auto" else saved_ui_lang
+        )
         load_locale(effective_lang)
 
         self.hotkeys = HotkeyManager()
@@ -199,15 +242,21 @@ class AppController(QObject):
         self.trans_win = TranslateWindow(self.settings)
         self.inplace_canvas = InPlaceCanvas()
 
+        self._shutdown_event = threading.Event()
         is_streamer = bool(self.settings.get("streamer_mode", False))
         self.inplace_canvas.set_capture_visibility(not is_streamer)
+        self.inplace_canvas.set_mouse_actions_enabled(
+            bool(self.settings.get("inplace_mouse_actions", True))
+        )
 
         self._last_bbox = None
         self.trans_win.stop_requested.connect(lambda: self._on_hotkey("stop"))
         self.trans_win.clear_requested.connect(lambda: self._on_hotkey("clear"))
         self.trans_win.pause_requested.connect(lambda: self._on_hotkey("pause"))
         self.trans_win.retry_requested.connect(self._retry_last_translation)
-        self.settings_win = SettingsWindow(self.settings, self.hotkeys, on_exit=self.exit_app)
+        self.settings_win = SettingsWindow(
+            self.settings, self.hotkeys, on_exit=self.exit_app
+        )
         self._auto_paused = False
         self._is_translating = False  # <--- Замок: защищает от очередей из 10 дублей!
 
@@ -235,8 +284,9 @@ class AppController(QObject):
         self.ocr.state_changed.connect(self.settings_win.ocr_pill.set_state)
         self.ocr.engine_changed.connect(self.settings_win.on_active_ocr_changed)
         from backend.translators import get_vram_info
+
         # Честно проверяем наличие видеокарты через системный драйвер:
-        has_gpu = (get_vram_info() is not None)
+        has_gpu = get_vram_info() is not None
         self.settings_win.set_gpu_available(has_gpu)
         self.ocr.gpu_result.connect(self._on_gpu_result)
         self.ocr.read_result.connect(self._on_read_result)
@@ -254,7 +304,9 @@ class AppController(QObject):
         self._model_loading = False
 
         self.model_manager = ModelManager(bool(self.settings.get("gpu", False)))
-        self.model_manager.progress_started.connect(self.settings_win.model_load_started)
+        self.model_manager.progress_started.connect(
+            self.settings_win.model_load_started
+        )
         self.model_manager.progress_started.connect(self._on_model_load_started)
         self.model_manager.progress.connect(self.settings_win.model_progress)
         self.model_manager.ready.connect(self.settings_win.model_loaded)
@@ -283,9 +335,13 @@ class AppController(QObject):
         if engine in LOCAL_ENGINES:
             is_c, _ = is_model_cached(engine)
             if is_c:
-                m_file = self.settings.get("selected_gguf", "") if engine == "qwen" else ""
+                m_file = (
+                    self.settings.get("selected_gguf", "") if engine == "qwen" else ""
+                )
                 n_threads = int(self.settings.get("cpu_threads", 0))
-                self.model_manager.load(engine, model_filename=m_file, n_threads=n_threads)
+                self.model_manager.load(
+                    engine, model_filename=m_file, n_threads=n_threads
+                )
 
         self.settings.changed.connect(self._on_setting_changed)
         self.translation_ready.connect(self._apply_translation_result)
@@ -304,10 +360,15 @@ class AppController(QObject):
 
         # Отложенный запрос на апдейт
         self.update_available.connect(self._on_update_available)
-        
+
         # Даём сети и приложению 3 секунды на спокойный старт
         def _check_updates():
-            task = UpdateCheckTask(lambda data: self.update_available.emit(data))
+            if self._shutdown_event.is_set():
+                return
+            task = UpdateCheckTask(
+                lambda data: self.update_available.emit(data),
+                cancel_event=self._shutdown_event,
+            )
             QThreadPool.globalInstance().start(task)
 
         QTimer.singleShot(3000, _check_updates)
@@ -324,7 +385,9 @@ class AppController(QObject):
         # Настройках молчала. Регрессия: см. tests/test_app_controller.py.
         self.settings_win.clear_all_cache_requested.connect(self._on_clear_all_cache)
 
-        self.trans_win.toolbar.lang_pair_clicked.connect(self.settings.set_language_pair)
+        self.trans_win.toolbar.lang_pair_clicked.connect(
+            self.settings.set_language_pair
+        )
         self.trans_win.toolbar.open_settings_clicked.connect(self.show_settings)
 
         # Привязанное окно игры (HWND и имя процесса)
@@ -349,7 +412,9 @@ class AppController(QObject):
         # тут же перетирался вторым canvas'ом с дефолтной WDA_EXCLUDEFROMCAPTURE —
         # Stream Mode работал задом наперёд (НЕ-стримеры были скрыты от OBS).
         # Регрессия: см. tests/test_app_controller.py::test_inplace_canvas_created_once.
-        self.inplace_canvas.point_translate_requested.connect(self._on_point_lookup_requested)
+        self.inplace_canvas.point_translate_requested.connect(
+            self._on_point_lookup_requested
+        )
 
     def _toggle_pause_auto(self):
         if not self._auto_active:
@@ -429,22 +494,29 @@ class AppController(QObject):
     def _on_runtime_finished(self, backend_id: str):
         print(f"[ctrl] Рантайм {backend_id} успешно установлен и прошел Smoke Test!")
         self.settings_win.runtime_finished(backend_id)
-        self.settings_win.toast.show_toast(f"Движок {backend_id.upper()} готов к работе!")
+        self.settings_win.toast.show_toast(
+            f"Движок {backend_id.upper()} готов к работе!"
+        )
 
         # Если у нас сейчас выбран Qwen и выбрана модель — запускаем сервер
         if self.settings.get("translator") == "qwen":
             selected_model = self.settings.get("selected_gguf", "")
             if selected_model:
                 use_gpu = bool(self.settings.get("gpu", True))
-                self.model_manager.load("qwen", use_gpu=use_gpu, model_filename=selected_model)
+                self.model_manager.load(
+                    "qwen", use_gpu=use_gpu, model_filename=selected_model
+                )
 
     def _on_download_gguf(self, item_dict: dict):
         from backend.llama_server import GgufDownloadWorker
+
         self.settings_win.model_load_started()
 
         self._gguf_worker = GgufDownloadWorker(item_dict)
         self._gguf_worker.progress.connect(self.settings_win.model_progress)
-        self._gguf_worker.failed.connect(lambda fn, err: self.settings_win.model_failed("qwen", err))
+        self._gguf_worker.failed.connect(
+            lambda fn, err: self.settings_win.model_failed("qwen", err)
+        )
         self._gguf_worker.finished.connect(self._on_gguf_download_finished)
         self._gguf_worker.start_download()
 
@@ -459,6 +531,7 @@ class AppController(QObject):
 
     def _on_delete_gguf(self, filename: str):
         from backend.llama_server import delete_gguf_model
+
         if self.settings.get("translator") == "qwen":
             self.model_manager.unload()
 
@@ -468,42 +541,66 @@ class AppController(QObject):
 
     # ---------- выделение области и OCR ----------
     def _start_selection(self):
-     """Alt+Q: 1-Click захват привязанного ИЛИ активного окна игры без рамок."""
-     if self._is_selecting:
-         return
+        """Alt+Q: 1-Click захват привязанного ИЛИ активного окна игры без рамок."""
+        if self._is_selecting:
+            return
 
-     mode = self.settings.get("overlay_mode", "chat")
+        mode = self.settings.get("overlay_mode", "chat")
 
-     if mode == "inplace":
-         from backend.window_tracker import get_active_window, get_window_exact_rect
-         
-         # 1. Берем привязанное окно ИЛИ текущее активное окно под фокусом
-         target_hwnd = self._pinned_hwnd
-         if not target_hwnd:
-             active = get_active_window()
-             if active and active.exe_name.lower() not in ("screentale.exe", "python.exe", "explorer.exe"):
-                 target_hwnd = active.hwnd
-                 print(f"[ctrl] Авто-захват активного окна под курсором: {active.exe_name}")
+        if mode == "inplace":
+            from backend.window_tracker import (
+                get_active_window,
+                get_window_dpi_scale,
+                get_window_exact_rect,
+            )
 
-         if target_hwnd:
-             rect = get_window_exact_rect(target_hwnd)
-             if rect and rect.width() > 200 and rect.height() > 200:
-                 self.inplace_canvas.clear()
-                 bbox = (rect.left(), rect.top(), rect.right(), rect.bottom())
-                 self._last_bbox = bbox
-                 print(f"[ctrl] 1-Click In-Place (Alt+Q): захват окна игры {bbox}")
-                 self.ocr.read(bbox, context="single")
-                 return
+            # 1. Берем привязанное окно ИЛИ текущее активное окно под фокусом
+            target_hwnd = self._pinned_hwnd
+            if not target_hwnd:
+                active = get_active_window()
+                if active and active.exe_name.lower() not in (
+                    "screentale.exe",
+                    "python.exe",
+                    "explorer.exe",
+                ):
+                    target_hwnd = active.hwnd
+                    print(
+                        f"[ctrl] Авто-захват активного окна под курсором: {active.exe_name}"
+                    )
 
-     # Если ничего не привязано и не активно — стандартное ручное выделение рамкой
-     self._is_selecting = True
-     self.inplace_canvas.clear()
-     
-     self._was_trans_win_visible = self.trans_win.isVisible() and not self.trans_win.force_hidden
-     if self._was_trans_win_visible:
-         self.trans_win.hide()
+            if target_hwnd:
+                rect = get_window_exact_rect(target_hwnd)
+                if rect and rect.width() > 200 and rect.height() > 200:
+                    self.inplace_canvas.clear()
+                    # DWM возвращает физические пиксели, а ocr.read() ожидает
+                    # логические координаты и сам умножает на dpi_scale.
+                    scale = get_window_dpi_scale(target_hwnd)
+                    bbox = (
+                        round(rect.left() / scale),
+                        round(rect.top() / scale),
+                        round((rect.left() + rect.width()) / scale),
+                        round((rect.top() + rect.height()) / scale),
+                    )
+                    self._last_bbox = bbox
+                    print(
+                        f"[ctrl] 1-Click In-Place (Alt+Q): захват окна игры {bbox} (scale={scale})"
+                    )
+                    self.ocr.read(bbox, context="single")
+                    return
 
-     self.selector = ScreenSelector(self._on_area_selected, on_cancel=self._on_selection_cancel)
+        # Если ничего не привязано и не активно — стандартное ручное выделение рамкой
+        self._is_selecting = True
+        self.inplace_canvas.clear()
+
+        self._was_trans_win_visible = (
+            self.trans_win.isVisible() and not self.trans_win.force_hidden
+        )
+        if self._was_trans_win_visible:
+            self.trans_win.hide()
+
+        self.selector = ScreenSelector(
+            self._on_area_selected, on_cancel=self._on_selection_cancel
+        )
 
     def _on_area_selected(self, bbox):
         self._is_selecting = False
@@ -523,11 +620,16 @@ class AppController(QObject):
     def _on_selection_cancel(self):
         self._is_selecting = False
         self.selector = None
-        if getattr(self, "_was_trans_win_visible", False) and not self.trans_win.force_hidden:
+        if (
+            getattr(self, "_was_trans_win_visible", False)
+            and not self.trans_win.force_hidden
+        ):
             self.trans_win.show()
 
     def _on_read_result(self, bbox, text, blocks, context):
-        print(f"[ctrl] read_result ctx={context}, блоков с координатами: {len(blocks)}: {text[:50]!r}")
+        print(
+            f"[ctrl] read_result ctx={context}, блоков с координатами: {len(blocks)}: {text[:50]!r}"
+        )
         vlog(f"[ctrl] read_result (full) ctx={context}: {text!r}")
 
         if any(tag in text.lower() for tag in ("[ctrl]", "[auto]", "[inplace]")):
@@ -542,6 +644,7 @@ class AppController(QObject):
                 return
 
             from frontend.inplace_canvas import cluster_lines
+
             clusters = cluster_lines(blocks)
             if not clusters:
                 return
@@ -557,21 +660,22 @@ class AppController(QObject):
 
             if not target_cluster and clusters and click_pt:
                 target_cluster = min(
-                    clusters, 
-                    key=lambda c: (c["rect"].center() - click_pt).manhattanLength()
+                    clusters,
+                    key=lambda c: (c["rect"].center() - click_pt).manhattanLength(),
                 )
 
             if target_cluster:
                 target_text = target_cluster["text"].strip()
                 if target_text:
                     print(f"[ctrl] Выделен целевой баббл под мышкой: {target_text!r}")
-                    
+
                     # ИСПРАВЛЕНО: у b['rect'] формат (x, y, w, h), переводим в QRect для .center() и .contains()
                     self._last_blocks = [
-                        b for b in blocks 
+                        b
+                        for b in blocks
                         if target_cluster["rect"].contains(QRect(*b["rect"]).center())
                     ] or blocks
-                    
+
                     self._last_source = target_text
                     self._request_translation(target_text, blocks=self._last_blocks)
             return
@@ -581,8 +685,14 @@ class AppController(QObject):
         # ------------------------------------------------------------------
         src_lang = self.settings.get("src_lang", "en")
         dst_lang = self.settings.get("dst_lang", "ru")
-        if not text.startswith("[") and src_lang != dst_lang and is_target_script(text, dst_lang):
-            vlog(f"[ctrl] На экране обнаружен готовый перевод ({dst_lang}) — пропускаем кадр")
+        if (
+            not text.startswith("[")
+            and src_lang != dst_lang
+            and is_target_script(text, dst_lang)
+        ):
+            vlog(
+                f"[ctrl] На экране обнаружен готовый перевод ({dst_lang}) — пропускаем кадр"
+            )
             return
 
         # Сохраняем актуальные блоки координат для In-Place
@@ -593,7 +703,9 @@ class AppController(QObject):
         # ------------------------------------------------------------------
         if context == "auto":
             if getattr(self, "_is_translating", False):
-                vlog("[ctrl] Переводчик занят генерацией — пропускаем промежуточный такт")
+                vlog(
+                    "[ctrl] Переводчик занят генерацией — пропускаем промежуточный такт"
+                )
                 return
             if text.startswith("["):
                 return
@@ -607,8 +719,10 @@ class AppController(QObject):
                 self._pending_auto_blocks = blocks
                 self._auto_timer.start(int(self.settings.get("auto_delay_ms", 800)))
                 return
-            if self._last_auto_text and SequenceMatcher(
-                    None, norm, self._last_auto_text).ratio() > 0.96:
+            if (
+                self._last_auto_text
+                and SequenceMatcher(None, norm, self._last_auto_text).ratio() > 0.96
+            ):
                 return
             self._last_auto_text = norm
             self._pending_auto_text = text
@@ -639,16 +753,25 @@ class AppController(QObject):
         # Умная структурированная передача мульти-бабблов для In-Place
         if mode == "inplace" and blocks:
             from frontend.inplace_canvas import cluster_lines
+
             clusters = cluster_lines(blocks)
             if len(clusters) > 1:
-                numbered_prompt = "\n".join(f"[{i + 1}] {c['text']}" for i, c in enumerate(clusters))
-                print(f"[ctrl] Структурированный запрос из {len(clusters)} бабблов:\n{numbered_prompt}")
+                numbered_prompt = "\n".join(
+                    f"[{i + 1}] {c['text']}" for i, c in enumerate(clusters)
+                )
+                print(
+                    f"[ctrl] Структурированный запрос из {len(clusters)} бабблов:\n{numbered_prompt}"
+                )
                 # P0: передаём clusters, чтобы response-side не re-кластеризовал.
-                self._request_translation(numbered_prompt, blocks=blocks, clusters=clusters)
+                self._request_translation(
+                    numbered_prompt, blocks=blocks, clusters=clusters
+                )
             else:
                 # P0: одиночный кластер (или 0) — тоже передаём, чтобы response-side
                 # использовал его, а не re-кластеризовал blocks.
-                self._request_translation(text, blocks=blocks, clusters=clusters or None)
+                self._request_translation(
+                    text, blocks=blocks, clusters=clusters or None
+                )
             return
 
         self._request_translation(text, blocks=blocks)
@@ -660,15 +783,20 @@ class AppController(QObject):
             self._stop_auto_mode()
         elif not self._is_selecting:
             self._is_selecting = True
-            self._was_trans_win_visible = self.trans_win.isVisible() and not self.trans_win.force_hidden
+            self._was_trans_win_visible = (
+                self.trans_win.isVisible() and not self.trans_win.force_hidden
+            )
             if self._was_trans_win_visible:
                 self.trans_win.hide()
 
-            self.selector = ScreenSelector(self._on_auto_area_selected,
-                                           on_cancel=self._on_selection_cancel)
+            self.selector = ScreenSelector(
+                self._on_auto_area_selected, on_cancel=self._on_selection_cancel
+            )
 
     def _on_auto_area_selected(self, bbox):
-        print(f"[auto] область выбрана: {bbox}, force_hidden={self.trans_win.force_hidden}")
+        print(
+            f"[auto] область выбрана: {bbox}, force_hidden={self.trans_win.force_hidden}"
+        )
         self._is_selecting = False
         self.selector = None
         self._auto_bbox = bbox
@@ -684,22 +812,24 @@ class AppController(QObject):
                 "Окно перевода скрыто. Показать — Ctrl+`\n"
                 "Авто-режим работает, переводы копируются в буфер.",
                 QSystemTrayIcon.MessageIcon.Information,
-                5000)
+                5000,
+            )
             return
 
         x, y, intersects = self._compute_trans_window_pos(bbox)
         bbox_rect = QRect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1])
         self.trans_win.set_forbidden_rect(bbox_rect)
         self.trans_win.show_notice(
-            "[Авто-режим включён: отслеживаю область. Alt+W — выключить]",
-            x=x, y=y)
+            "[Авто-режим включён: отслеживаю область. Alt+W — выключить]", x=x, y=y
+        )
         if intersects:
             self.tray.showMessage(
                 "ScreenTale",
                 "Окно перевода наезжает на область OCR.\n"
                 "Сдвиньте окно или уменьшите область OCR (Alt+W).",
                 QSystemTrayIcon.MessageIcon.Warning,
-                6000)
+                6000,
+            )
         self._auto_bbox = bbox
         self._last_bbox = bbox
 
@@ -727,20 +857,44 @@ class AppController(QObject):
         candidates = []
         free_top = top - screen_top
         if free_top >= needed_v:
-            candidates.append(("сверху", left + 10 - SHADOW_MARGIN,
-                                top - GAP - win_h - SHADOW_MARGIN, free_top))
+            candidates.append(
+                (
+                    "сверху",
+                    left + 10 - SHADOW_MARGIN,
+                    top - GAP - win_h - SHADOW_MARGIN,
+                    free_top,
+                )
+            )
         free_bottom = screen_bottom - bottom
         if free_bottom >= needed_v:
-            candidates.append(("снизу", left + 10 - SHADOW_MARGIN,
-                                bottom + GAP - SHADOW_MARGIN, free_bottom))
+            candidates.append(
+                (
+                    "снизу",
+                    left + 10 - SHADOW_MARGIN,
+                    bottom + GAP - SHADOW_MARGIN,
+                    free_bottom,
+                )
+            )
         free_left = left - screen_left
         if free_left >= needed_h:
-            candidates.append(("слева", left - GAP - win_w - SHADOW_MARGIN,
-                                top + 10 - SHADOW_MARGIN, free_left))
+            candidates.append(
+                (
+                    "слева",
+                    left - GAP - win_w - SHADOW_MARGIN,
+                    top + 10 - SHADOW_MARGIN,
+                    free_left,
+                )
+            )
         free_right = screen_right - right
         if free_right >= needed_h:
-            candidates.append(("справа", right + GAP - SHADOW_MARGIN,
-                                top + 10 - SHADOW_MARGIN, free_right))
+            candidates.append(
+                (
+                    "справа",
+                    right + GAP - SHADOW_MARGIN,
+                    top + 10 - SHADOW_MARGIN,
+                    free_right,
+                )
+            )
 
         if candidates:
             best = max(candidates, key=lambda c: c[3])
@@ -753,10 +907,30 @@ class AppController(QObject):
             return x, y, False
 
         fallback = [
-            ("сверху", left + 10 - SHADOW_MARGIN, top - GAP - win_h - SHADOW_MARGIN, free_top),
-            ("снизу", left + 10 - SHADOW_MARGIN, bottom + GAP - SHADOW_MARGIN, free_bottom),
-            ("слева", left - GAP - win_w - SHADOW_MARGIN, top + 10 - SHADOW_MARGIN, free_left),
-            ("справа", right + GAP - SHADOW_MARGIN, top + 10 - SHADOW_MARGIN, free_right),
+            (
+                "сверху",
+                left + 10 - SHADOW_MARGIN,
+                top - GAP - win_h - SHADOW_MARGIN,
+                free_top,
+            ),
+            (
+                "снизу",
+                left + 10 - SHADOW_MARGIN,
+                bottom + GAP - SHADOW_MARGIN,
+                free_bottom,
+            ),
+            (
+                "слева",
+                left - GAP - win_w - SHADOW_MARGIN,
+                top + 10 - SHADOW_MARGIN,
+                free_left,
+            ),
+            (
+                "справа",
+                right + GAP - SHADOW_MARGIN,
+                top + 10 - SHADOW_MARGIN,
+                free_right,
+            ),
         ]
         best = max(fallback, key=lambda c: c[3])
         _side, x, y, _ = best
@@ -766,11 +940,26 @@ class AppController(QObject):
         self._auto_active = False
         self._auto_timer.stop()
         if self._auto_worker is not None:
-            self._auto_worker.requestInterruption()
-            if not self._auto_worker.wait(2000):
-                self._auto_worker.terminate()
-                self._auto_worker.wait(1000)
+            worker = self._auto_worker
             self._auto_worker = None
+            worker.requestInterruption()
+            try:
+                worker.region_changed.disconnect(self._on_region_changed)
+            except (TypeError, RuntimeError):
+                pass
+            if not worker.wait(3000):
+                print(
+                    "[auto][warn] AutoModeWorker не завершился за 3000 мс — "
+                    "terminate() не вызывается; ждём естественного выхода"
+                )
+                dangling = getattr(self, "_dangling_auto_workers", None)
+                if dangling is None:
+                    dangling = []
+                    self._dangling_auto_workers = dangling
+                dangling.append(worker)
+                worker.finished.connect(
+                    lambda w=worker: dangling.remove(w) if w in dangling else None
+                )
         self._last_auto_text = ""
         self._pending_auto_text = ""
         self._last_sent_auto_text = ""
@@ -797,7 +986,9 @@ class AppController(QObject):
             if not self.trans_win.isVisible() or self.trans_win.force_hidden:
                 return
         elif mode != "inplace":
-            vlog(f"[ctrl] _on_region_changed: неизвестный overlay_mode={mode!r}, пропуск")
+            vlog(
+                f"[ctrl] _on_region_changed: неизвестный overlay_mode={mode!r}, пропуск"
+            )
             return
         self.ocr.read(self._auto_bbox, context="auto")
 
@@ -827,16 +1018,24 @@ class AppController(QObject):
         mode = self.settings.get("overlay_mode", "chat")
         if mode == "inplace" and blocks:
             from frontend.inplace_canvas import cluster_lines
+
             clusters = cluster_lines(blocks)
             if len(clusters) > 1:
                 numbered_prompt = "\n".join(
-                    f"[{i + 1}] {c['text']}" for i, c in enumerate(clusters))
-                print(f"[ctrl] Auto: структурированный запрос из {len(clusters)} бабблов")
-                self._request_translation(numbered_prompt, blocks=blocks, clusters=clusters)
+                    f"[{i + 1}] {c['text']}" for i, c in enumerate(clusters)
+                )
+                print(
+                    f"[ctrl] Auto: структурированный запрос из {len(clusters)} бабблов"
+                )
+                self._request_translation(
+                    numbered_prompt, blocks=blocks, clusters=clusters
+                )
             else:
                 # Single cluster (или 0) — передаём его, чтобы response-side
                 # не re-кластеризовал. Если clusters пуст — clusters=None.
-                self._request_translation(text, blocks=blocks, clusters=clusters or None)
+                self._request_translation(
+                    text, blocks=blocks, clusters=clusters or None
+                )
             return
 
         self._request_translation(text)
@@ -849,7 +1048,9 @@ class AppController(QObject):
         self._is_translating = True
 
         # Сохраняем blocks в фоновые переводы для этой последовательности (seq)
-        target_blocks = blocks if blocks is not None else getattr(self, "_last_blocks", [])
+        target_blocks = (
+            blocks if blocks is not None else getattr(self, "_last_blocks", [])
+        )
 
         # Получаем выбранную языковую пару из настроек
         src_lang = self.settings.get("src_lang", "en")
@@ -857,14 +1058,18 @@ class AppController(QObject):
 
         #  ЗАЩИТА: если исходный и целевой языки совпадают (например, RU -> RU)
         if src_lang == dst_lang:
-            print(f"[ctrl] Исходный и целевой язык совпадают ({src_lang.upper()}) -> мгновенный вывод оригинала")
+            print(
+                f"[ctrl] Исходный и целевой язык совпадают ({src_lang.upper()}) -> мгновенный вывод оригинала"
+            )
             self._req_seq += 1
             self._apply_translation_result(self._req_seq, text)
             return
 
         # Защита от перегрузки очереди (Backpressure, до 3 реплик)
         MAX_PENDING = 3
-        untranslated = [s for s, data in self._pending_translations.items() if data[3] is None]
+        untranslated = [
+            s for s, data in self._pending_translations.items() if data[3] is None
+        ]
         if len(untranslated) >= MAX_PENDING:
             oldest_seq = min(untranslated)
             self._pending_translations[oldest_seq][3] = "[skip]"
@@ -874,14 +1079,20 @@ class AppController(QObject):
         seq = self._req_seq
         engine = self.settings.get("translator", "google")
 
-        print(f"[ctrl] запрос перевода ({src_lang.upper()} -> {dst_lang.upper()}): движок={engine}, seq={seq}")
+        print(
+            f"[ctrl] запрос перевода ({src_lang.upper()} -> {dst_lang.upper()}): движок={engine}, seq={seq}"
+        )
         # P0: храним clusters (index 5) рядом с blocks (index 4), чтобы
         # response-side (_flush_pending_translations) использовал их вместо
         # повторной кластеризации. clusters=None — для chat-режима или если
         # кластеризация не выполнялась (тогда response-side сделает её сам).
         self._pending_translations[seq] = [
-            time.strftime("%H:%M:%S"), time.monotonic(), text, None,
-            target_blocks, clusters
+            time.strftime("%H:%M:%S"),
+            time.monotonic(),
+            text,
+            None,
+            target_blocks,
+            clusters,
         ]
         self.trans_win.set_status("busy", "Перевод…")
 
@@ -891,13 +1102,21 @@ class AppController(QObject):
                 self._loading_queue.append(seq)
                 return
             # Передаем языки в локальный менеджер (LLM / NLLB / Opus)
-            self.model_manager.translate(text, seq, src_lang=src_lang, dst_lang=dst_lang)
+            self.model_manager.translate(
+                text, seq, src_lang=src_lang, dst_lang=dst_lang
+            )
         else:
             # Передаем языки в онлайн-таску (Google / MyMemory)
-            task = _OnlineTask(engine, text, seq,
-                               self.translation_ready.emit,
-                               self.translation_failed.emit,
-                               src_lang=src_lang, dst_lang=dst_lang)
+            task = _OnlineTask(
+                engine,
+                text,
+                seq,
+                self.translation_ready.emit,
+                self.translation_failed.emit,
+                src_lang=src_lang,
+                dst_lang=dst_lang,
+                cancel_event=self._shutdown_event,
+            )
             QThreadPool.globalInstance().start(task)
 
     def _apply_translation_result(self, seq, text):
@@ -915,7 +1134,11 @@ class AppController(QObject):
             self._pending_translations[seq][3] = text
         else:
             self._pending_translations[seq] = [
-                time.strftime("%H:%M:%S"), time.monotonic(), "?", text]
+                time.strftime("%H:%M:%S"),
+                time.monotonic(),
+                "?",
+                text,
+            ]
 
         self._flush_pending_translations()
 
@@ -938,7 +1161,9 @@ class AppController(QObject):
             # translation, blocks, clusters). Старые 5-элементные записи
             # обрабатываем через fallback.
             if len(entry) >= 6:
-                timestamp, sent_mono, source, translation, _blocks, stored_clusters = entry[:6]
+                timestamp, sent_mono, source, translation, _blocks, stored_clusters = (
+                    entry[:6]
+                )
             elif len(entry) >= 5:
                 timestamp, sent_mono, source, translation, _blocks = entry[:5]
                 stored_clusters = None
@@ -979,17 +1204,22 @@ class AppController(QObject):
                             clusters = stored_clusters
                         else:
                             from frontend.inplace_canvas import cluster_lines
+
                             clusters = cluster_lines(blocks)
                         # Прозрачность текста в In-Place — отдельная от подложки настройка.
                         text_op = float(self.settings.get("text_opacity", 1.0))
                         if len(clusters) > 1:
-                            translations = parse_structured_translation(translation, len(clusters))
+                            translations = parse_structured_translation(
+                                translation, len(clusters)
+                            )
                             self.inplace_canvas.display_structured_translation(
-                                clusters, translations, text_opacity=text_op)
+                                clusters, translations, text_opacity=text_op
+                            )
                         else:
                             clean_trans = re.sub(r"^\[1\]\s*", "", translation).strip()
                             self.inplace_canvas.display_structured_translation(
-                                clusters, [clean_trans], text_opacity=text_op)
+                                clusters, [clean_trans], text_opacity=text_op
+                            )
                 elif mode == "chat":
                     # J1: явная проверка chat вместо неявного else. Опечатки в
                     # overlay_mode больше не покажут перевод в чате автоматически.
@@ -997,7 +1227,9 @@ class AppController(QObject):
                     self.inplace_canvas.hide()
                     self.trans_win.show_translation(f"({timestamp}) {translation}")
                 else:
-                    vlog(f"[ctrl] неизвестный overlay_mode={mode!r}, перевод не показан")
+                    vlog(
+                        f"[ctrl] неизвестный overlay_mode={mode!r}, перевод не показан"
+                    )
                     self.inplace_canvas.clear()
                     self.inplace_canvas.hide()
 
@@ -1017,12 +1249,16 @@ class AppController(QObject):
         if self._fallback_active or not is_network_error(error):
             return
 
-        available_engine = get_available_offline_engine(src_lang=self.settings.get("src_lang", "en"), 
-                                                dst_lang=self.settings.get("dst_lang", "ru"), 
-                                                preferred="opus")
+        available_engine = get_available_offline_engine(
+            src_lang=self.settings.get("src_lang", "en"),
+            dst_lang=self.settings.get("dst_lang", "ru"),
+            preferred="opus",
+        )
         if available_engine is None:
             self._apply_translation_result(
-                seq, "[Интернет недоступен, а офлайн-модель не скачана. Скачайте её в Настройках]")
+                seq,
+                "[Интернет недоступен, а офлайн-модель не скачана. Скачайте её в Настройках]",
+            )
             self.trans_win.set_status("error", "Нет сети и модели")
             return
 
@@ -1037,7 +1273,9 @@ class AppController(QObject):
 
     def _on_model_load_started(self):
         self._model_loading = True
-        print("[ctrl] статус модели: загрузка началась -> включен режим накопления очереди")
+        print(
+            "[ctrl] статус модели: загрузка началась -> включен режим накопления очереди"
+        )
 
     def _on_model_ready(self, engine_id):
         self._model_loading = False
@@ -1068,13 +1306,15 @@ class AppController(QObject):
             while self._loading_queue:
                 q_seq = self._loading_queue.pop(0)
                 self._apply_translation_result(
-                    q_seq, f"[Перевод не удался: сбой загрузки модели {engine_id}]")
+                    q_seq, f"[Перевод не удался: сбой загрузки модели {engine_id}]"
+                )
 
         if self._fallback_active:
             self._fallback_active = False
             self._pending_fallback = None
             self.trans_win.show_notice(
-                f"[Не удалось переключиться на офлайн-модель: {_short(error)}]")
+                f"[Не удалось переключиться на офлайн-модель: {_short(error)}]"
+            )
             self.trans_win.set_status("error", "Модель не загрузилась")
 
     # ---------- настройки ----------
@@ -1092,12 +1332,19 @@ class AppController(QObject):
             self.trans_win.set_status("off", "Ожидание")
 
             if value in LOCAL_ENGINES:
-                m_file = self.settings.get("selected_gguf", "") if value == "qwen" else ""
+                m_file = (
+                    self.settings.get("selected_gguf", "") if value == "qwen" else ""
+                )
                 n_threads = int(self.settings.get("cpu_threads", 0))
                 is_c, _ = is_model_cached(value, filename=m_file)
                 if is_c:
                     use_gpu = bool(self.settings.get("gpu", True))
-                    self.model_manager.load(value, use_gpu=use_gpu, model_filename=m_file, n_threads=n_threads)
+                    self.model_manager.load(
+                        value,
+                        use_gpu=use_gpu,
+                        model_filename=m_file,
+                        n_threads=n_threads,
+                    )
                 else:
                     self.model_manager.unload()
             else:
@@ -1126,10 +1373,14 @@ class AppController(QObject):
             if self.settings.get("translator") == "qwen":
                 m_file = self.settings.get("selected_gguf", "")
                 use_gpu = bool(self.settings.get("gpu", True))
-                self.model_manager.load("qwen", use_gpu=use_gpu, model_filename=m_file, n_threads=int(value))
+                self.model_manager.load(
+                    "qwen", use_gpu=use_gpu, model_filename=m_file, n_threads=int(value)
+                )
         elif key == "streamer_mode":
             # True = скрыть от записи, False = разрешить скриншоты или в запись видео
             self.inplace_canvas.set_capture_visibility(not bool(value))
+        elif key == "inplace_mouse_actions":
+            self.inplace_canvas.set_mouse_actions_enabled(bool(value))
         elif key == "window_pinned":
             # C1+C2: Settings UI эмитит window_pinned с WindowInfo | None.
             # Ранее _on_setting_changed не обрабатывал этот ключ — pin через
@@ -1153,7 +1404,7 @@ class AppController(QObject):
                 # Переключились на In-Place: окно чата тихо прячется
                 self.trans_win.hide()
             else:
-                # Переключились на Чат: очищаем холст In-Place, 
+                # Переключились на Чат: очищаем холст In-Place,
                 # а окно чата само откроется при следующем переводе (или если оно уже было открыто)
                 self.inplace_canvas.clear()
                 self.inplace_canvas.hide()
@@ -1251,12 +1502,15 @@ class AppController(QObject):
             lbl_logo = QLabel()
             lbl_logo.setStyleSheet("background: transparent;")
             pix = QPixmap(logo_path).scaled(
-                28, 28,
+                28,
+                28,
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
             lbl_logo.setPixmap(pix)
-            h_lay.addWidget(lbl_logo, 0, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
+            h_lay.addWidget(
+                lbl_logo, 0, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
+            )
 
         act_header = QWidgetAction(menu)
         act_header.setDefaultWidget(header_widget)
@@ -1320,7 +1574,9 @@ class AppController(QObject):
         today = datetime.datetime.now(datetime.timezone.utc).date()
         snooze_date = (today + datetime.timedelta(days=7)).isoformat()
         self.settings.set("update_snooze_until", snooze_date)
-        self.settings_win.toast.show_toast("Напоминание об обновлении отложено на 7 дней")
+        self.settings_win.toast.show_toast(
+            "Напоминание об обновлении отложено на 7 дней"
+        )
 
     def _start_auto_update(self, manifest_data: dict):
 
@@ -1345,11 +1601,13 @@ class AppController(QObject):
                 "Требуются права Администратора",
                 "ScreenTale установлена в системную папку (например, Program Files).\n\n"
                 "Для автоматического обновления закройте программу, "
-                "нажмите по её ярлыку правой кнопкой мыши и выберите «Запуск от имени администратора»."
+                "нажмите по её ярлыку правой кнопкой мыши и выберите «Запуск от имени администратора».",
             )
             return
-        
-        self.settings_win.update_banner.set_downloading_state("Подключение к репозиторию…")
+
+        self.settings_win.update_banner.set_downloading_state(
+            "Подключение к репозиторию…"
+        )
         self.trans_win.set_status("busy", "Обновление…")
 
         self._update_worker = UpdateDownloadWorker(manifest_data)
@@ -1365,16 +1623,24 @@ class AppController(QObject):
 
     def _on_update_failed(self, error_msg: str):
         self.trans_win.set_status("error", "Ошибка обновления")
-        self.settings_win.toast.show_toast(f"Ошибка обновления: {_short(error_msg)}", ms=5000)
+        self.settings_win.toast.show_toast(
+            f"Ошибка обновления: {_short(error_msg)}", ms=5000
+        )
         self.settings_win.update_banner.hide()
 
     def _on_update_ready_to_restart(self):
-        self.settings_win.update_banner.update_progress(100, "Обновление готово! Перезапуск...")
+        self.settings_win.update_banner.update_progress(
+            100, "Обновление готово! Перезапуск..."
+        )
         self.settings_win.toast.show_toast("Перезапуск программы…")
         QTimer.singleShot(1000, self.exit_app)
 
     # ---------- выход ----------
     def exit_app(self):
+        # 0. Сигналим фоновым задачам QThreadPool сразу прервать ретрай-ожидания
+        self._shutdown_event.set()
+        QThreadPool.globalInstance().clear()
+
         # 1. Сначала ПРЯЧЕМ весь интерфейс, чтобы юзер видел мгновенный отклик
         self.trans_win.hide()
         self.settings_win.hide()
@@ -1388,11 +1654,14 @@ class AppController(QObject):
         self.ocr.stop()
         self.model_manager.stop()
         self.hotkeys.shutdown()
-        
+
         # вызываем force_save() вместо save()
-        self.settings.force_save() 
-        
-        QThreadPool.globalInstance().waitForDone(2000)
+        self.settings.force_save()
+
+        if not QThreadPool.globalInstance().waitForDone(5000):
+            print(
+                "[ctrl][warn] Не все фоновые задачи QThreadPool завершились за 5000 мс"
+            )
         self.app.quit()
 
     def _retry_last_translation(self):
@@ -1449,7 +1718,7 @@ class AppController(QObject):
 
         # 2. Проверяем, находится ли игра на переднем плане (в фокусе игрока)
         fg_hwnd = user32.GetForegroundWindow()
-        is_game_active = (fg_hwnd == self._pinned_hwnd)
+        is_game_active = fg_hwnd == self._pinned_hwnd
 
         # Если игрок переключился в браузер/Discord (Alt+Tab) -> прячем оверлей!
         if not is_game_active:
@@ -1457,7 +1726,10 @@ class AppController(QObject):
                 self.inplace_canvas.hide()
         else:
             # Игрок вернулся в игру -> если есть активный перевод, показываем!
-            if self.inplace_canvas.active_blocks and not self.inplace_canvas.isVisible():
+            if (
+                self.inplace_canvas.active_blocks
+                and not self.inplace_canvas.isVisible()
+            ):
                 self.inplace_canvas.show()
 
     def _on_point_lookup_requested(self, cursor_pos: QPoint):
@@ -1479,15 +1751,19 @@ class AppController(QObject):
         print(f"[ctrl] Точечный скан вокруг курсора: {bbox}")
         self.ocr.read(bbox, context="point_lookup")
 
+
 def main():
     # Флаг быстрой консольной диагностики: python main.py --doctor
     if "--doctor" in sys.argv:
         from debug_diagnostics import run_diagnostics
+
         run_diagnostics(export_zip=True)
         return
 
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("screentale.app.1")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "screentale.app.1"
+        )
     except Exception:
         pass
 

@@ -1,4 +1,5 @@
 """Менеджер рантаймов llama.cpp: автоопределение железа, скачивание и Smoke Test."""
+
 import os
 import shutil
 import subprocess
@@ -14,7 +15,9 @@ from backend.config import get_app_dir, get_data_dir
 
 # Фиксированный проверенный тег llama.cpp на GitHub
 LLAMA_PINNED_TAG = "b11224"
-GITHUB_RELEASE_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_PINNED_TAG}/"
+GITHUB_RELEASE_URL = (
+    f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_PINNED_TAG}/"
+)
 
 BACKENDS_CONFIG = {
     "cuda12": {
@@ -60,16 +63,17 @@ def get_server_exe() -> str:
 
 # backend/runtime_manager.py -> функция get_installed_backend
 
+
 def get_installed_backend() -> str | None:
     """Возвращает ID установленного бэкенда. Умеет определять ручную установку по DLL."""
     llama_dir = get_llama_dir()
     exe = get_server_exe()
-    
+
     if not os.path.isfile(exe):
         return None
 
     marker = os.path.join(llama_dir, ".backend")
-    
+
     # 1. Если маркер уже есть — читаем его
     if os.path.isfile(marker):
         try:
@@ -105,6 +109,7 @@ def detect_best_backend() -> str:
     # 1. Проверяем NVIDIA через системный драйвер NVML
     try:
         import ctypes
+
         nvml = ctypes.WinDLL("nvml.dll")
         if nvml.nvmlInit_v2() == 0:
             # D3: ранее тут звали nvml.nvmlShutdown(), что инвалидировало
@@ -119,6 +124,7 @@ def detect_best_backend() -> str:
     # 2. Проверяем поддержку Vulkan (наличие системного vulkan-1.dll)
     try:
         import ctypes
+
         vulkan = ctypes.WinDLL("vulkan-1.dll")
         if vulkan:
             return "vulkan"
@@ -149,7 +155,10 @@ def run_smoke_test() -> tuple[bool, str]:
         # Расшифровка типичных кодов падений Windows
         rc = proc.returncode
         if rc == 3221225781 or rc == -1073741515:  # 0xC0000135
-            return False, "Не найдены необходимые системные DLL (Visual C++ Redistributable)"
+            return (
+                False,
+                "Не найдены необходимые системные DLL (Visual C++ Redistributable)",
+            )
         if rc == 3221225501 or rc == -1073741795:  # 0xC000001D
             return False, "Процессор не поддерживает инструкции AVX2 этого бинарника"
 
@@ -160,37 +169,119 @@ def run_smoke_test() -> tuple[bool, str]:
         return False, "Тестовый запуск завис по таймауту"
     except Exception as e:
         return False, str(e)
-    
-def kill_llama_server():
-    """Принудительно глушит зависший процесс llama-server.exe БЕЗ удаления файлов."""
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "llama-server.exe", "/T"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            time.sleep(0.3)
-        except Exception:
-            pass
+
+
+def kill_llama_server() -> int:
+    """Глушит ТОЛЬКО процессы llama-server.exe, запущенные из папки ScreenTale.
+
+    Не трогает сторонние llama-server.exe, запущенные пользователем из других
+    каталогов (сравнивает полный путь через QueryFullProcessImageNameW).
+    Возвращает количество завершённых процессов.
+    """
+    if sys.platform != "win32":
+        return 0
+
+    import ctypes
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_TERMINATE = 0x0001
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    target_exe = os.path.normcase(os.path.realpath(get_server_exe()))
+    killed = 0
+    snap = None
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_PROCESSENTRY32W),
+        ]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_PROCESSENTRY32W),
+        ]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return 0
+
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.th32ProcessID and entry.szExeFile.lower() == "llama-server.exe":
+                h_proc = k32.OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    False,
+                    entry.th32ProcessID,
+                )
+                if h_proc:
+                    try:
+                        buf = ctypes.create_unicode_buffer(1024)
+                        size = wintypes.DWORD(len(buf))
+                        if k32.QueryFullProcessImageNameW(
+                            h_proc, 0, buf, ctypes.byref(size)
+                        ):
+                            proc_exe = os.path.normcase(os.path.realpath(buf.value))
+                            if proc_exe == target_exe:  # noqa: SIM102
+                                if k32.TerminateProcess(h_proc, 1):
+                                    killed += 1
+                    finally:
+                        k32.CloseHandle(h_proc)
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    except Exception as e:
+        print(f"[runtime][warn] Ошибка остановки зависшего llama-server: {e}")
+    finally:
+        if snap and snap != INVALID_HANDLE_VALUE:
+            k32.CloseHandle(snap)
+
+    if killed:
+        print(
+            f"[runtime] Завершено наших зависших процессов llama-server.exe: {killed}"
+        )
+        time.sleep(0.3)
+    return killed
+
 
 def clean_llama_dir() -> bool:
-    """Убивает зависший сервер и полностью очищает папку llama/ от старых DLL (только для переустановки)."""
-    # 1. Принудительно глушим старый процесс, если он почему-то еще жив
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "llama-server.exe", "/T"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                creationflags=_CREATE_NO_WINDOW,
-            )
-            time.sleep(0.3)
-        except Exception:
-            pass
+    """Убивает только наш зависший сервер и полностью очищает папку llama/ от старых DLL (только для переустановки)."""
+    # 1. Принудительно глушим старый процесс из НАШЕЙ папки, если он ещё жив
+    kill_llama_server()
 
     # 2. Удаляем все старые DLL и .exe, чтобы не смешивать бэкенды
     d = get_llama_dir()
@@ -226,6 +317,7 @@ def is_backend_supported(backend_id: str) -> tuple[bool, str]:
             return False, "Только для Windows"
         try:
             import ctypes
+
             nvml = ctypes.WinDLL("nvml.dll")
             if nvml.nvmlInit_v2() == 0:
                 # НЕ вызываем nvmlShutdown(), чтобы не ломать монитор VRAM в translators.py!
@@ -239,6 +331,7 @@ def is_backend_supported(backend_id: str) -> tuple[bool, str]:
             return False, "Только для Windows"
         try:
             import ctypes
+
             vulkan = ctypes.WinDLL("vulkan-1.dll")
             if vulkan:
                 return True, ""
@@ -248,13 +341,14 @@ def is_backend_supported(backend_id: str) -> tuple[bool, str]:
 
     return False, "Неизвестный бэкенд"
 
+
 # ============================================================
 # Фоновый воркер загрузки и распаковки рантайма
 # ============================================================
 class RuntimeDownloadWorker(QObject):
     progress = Signal(int, str)  # percent, label
-    finished = Signal(str)       # backend_id
-    failed = Signal(str, str)    # backend_id, error_message
+    finished = Signal(str)  # backend_id
+    failed = Signal(str, str)  # backend_id, error_message
 
     def __init__(self, backend_id: str):
         super().__init__()
@@ -277,7 +371,10 @@ class RuntimeDownloadWorker(QObject):
         # Чистим старый движок перед установкой нового
         self.progress.emit(0, "Подготовка: очистка старых компонентов…")
         if not clean_llama_dir():
-            self.failed.emit(self.backend_id, "Не удалось очистить папку llama/ (файлы заняты другим процессом)")
+            self.failed.emit(
+                self.backend_id,
+                "Не удалось очистить папку llama/ (файлы заняты другим процессом)",
+            )
             return
 
         temp_dir = os.path.join(get_data_dir(), "temp_runtime")
@@ -297,8 +394,13 @@ class RuntimeDownloadWorker(QObject):
                 self.progress.emit(0, f"Подключение {step_label}: {filename}…")
 
                 # Скачиваем файл
-                req = urllib.request.Request(url, headers={"User-Agent": "ScreenTale-RuntimeManager"})
-                with urllib.request.urlopen(req, timeout=30) as resp, open(zip_path, "wb") as out:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "ScreenTale-RuntimeManager"}
+                )
+                with (
+                    urllib.request.urlopen(req, timeout=30) as resp,
+                    open(zip_path, "wb") as out,
+                ):
                     total_size = int(resp.headers.get("Content-Length", 0))
                     downloaded = 0
                     block_size = 1024 * 256  # 256 KB
@@ -314,7 +416,10 @@ class RuntimeDownloadWorker(QObject):
                             pct = min(int(downloaded * 100 / total_size), 99)
                             mb_cur = downloaded / (1024 * 1024)
                             mb_tot = total_size / (1024 * 1024)
-                            self.progress.emit(pct, f"Скачивание {step_label}: {mb_cur:.1f} / {mb_tot:.1f} МБ")
+                            self.progress.emit(
+                                pct,
+                                f"Скачивание {step_label}: {mb_cur:.1f} / {mb_tot:.1f} МБ",
+                            )
 
                 if self._stop_flag:
                     return

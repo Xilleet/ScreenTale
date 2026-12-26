@@ -4,6 +4,7 @@
     <корень проекта>/llama/llama-server.exe   (+ все DLL из релиза llama.cpp)
     <корень проекта>/data/models/*.gguf
 """
+
 import atexit
 import json
 import os
@@ -64,6 +65,7 @@ SYSTEM_PROMPT = (
 _CREATE_NO_WINDOW = 0x08000000
 _job = None  # Job Object с KILL_ON_JOB_CLOSE: сервер не переживёт приложение
 
+
 def get_models_dir() -> str:
     d = os.path.join(get_data_dir(), "models")
     os.makedirs(d, exist_ok=True)
@@ -80,12 +82,16 @@ def get_installed_models() -> list[dict]:
                 full_path = os.path.join(d, f)
                 try:
                     size = os.path.getsize(full_path)
-                    models.append({
-                        "filename": f,
-                        "path": full_path,
-                        "size_bytes": size,
-                        "size_str": f"{size / (1024 * 1024 * 1024):.1f} ГБ" if size >= 1024**3 else f"{int(size / (1024 * 1024))} МБ",
-                    })
+                    models.append(
+                        {
+                            "filename": f,
+                            "path": full_path,
+                            "size_bytes": size,
+                            "size_str": f"{size / (1024 * 1024 * 1024):.1f} ГБ"
+                            if size >= 1024**3
+                            else f"{int(size / (1024 * 1024))} МБ",
+                        }
+                    )
                 except OSError:
                     pass
     return models
@@ -150,36 +156,56 @@ def _assign_to_kill_job(proc) -> bool:
         k32.CreateJobObjectW.restype = ctypes.c_void_p
         k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
         k32.SetInformationJobObject.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
         k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
         class BASIC(ctypes.Structure):
-            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
-                        ("PerJobUserTimeLimit", ctypes.c_int64),
-                        ("LimitFlags", wintypes.DWORD),
-                        ("MinimumWorkingSetSize", ctypes.c_size_t),
-                        ("MaximumWorkingSetSize", ctypes.c_size_t),
-                        ("ActiveProcessLimit", wintypes.DWORD),
-                        ("Affinity", ctypes.c_size_t),
-                        ("PriorityClass", wintypes.DWORD),
-                        ("SchedulingClass", wintypes.DWORD)]
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
 
         class IO(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_uint64) for n in (
-                "ReadOps", "WriteOps", "OtherOps", "ReadBytes", "WriteBytes", "OtherBytes")]
+            _fields_ = [
+                (n, ctypes.c_uint64)
+                for n in (
+                    "ReadOps",
+                    "WriteOps",
+                    "OtherOps",
+                    "ReadBytes",
+                    "WriteBytes",
+                    "OtherBytes",
+                )
+            ]
 
         class EXT(ctypes.Structure):
-            _fields_ = [("Basic", BASIC), ("Io", IO),
-                        ("ProcessMemoryLimit", ctypes.c_size_t),
-                        ("JobMemoryLimit", ctypes.c_size_t),
-                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            _fields_ = [
+                ("Basic", BASIC),
+                ("Io", IO),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
 
         if _job is None:
             _job = k32.CreateJobObjectW(None, None)
             info = EXT()
             info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            k32.SetInformationJobObject(_job, 9, ctypes.byref(info), ctypes.sizeof(info))
+            k32.SetInformationJobObject(
+                _job, 9, ctypes.byref(info), ctypes.sizeof(info)
+            )
         k32.AssignProcessToJobObject(_job, int(proc._handle))
         return True
     except Exception as e:
@@ -194,8 +220,8 @@ def _assign_to_kill_job(proc) -> bool:
 # ============================================================
 class GgufDownloadWorker(QObject):
     progress = Signal(int, str)  # percent (-1 = indeterminate), status_text
-    finished = Signal(str)       # filename
-    failed = Signal(str, str)    # filename, error
+    finished = Signal(str)  # filename
+    failed = Signal(str, str)  # filename, error
 
     def __init__(self, item: dict):
         super().__init__()
@@ -221,9 +247,14 @@ class GgufDownloadWorker(QObject):
 
         try:
             self.progress.emit(0, f"Подключение: {self.item.get('title', filename)}…")
-            req = urllib.request.Request(url, headers={"User-Agent": "ScreenTale-Downloader"})
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "ScreenTale-Downloader"}
+            )
 
-            with urllib.request.urlopen(req, timeout=30) as resp, open(part_path, "wb") as out:
+            with (
+                urllib.request.urlopen(req, timeout=30) as resp,
+                open(part_path, "wb") as out,
+            ):
                 total_size = int(resp.headers.get("Content-Length", 0))
                 downloaded = 0
                 block_size = 1024 * 256  # 256 KB
@@ -242,7 +273,11 @@ class GgufDownloadWorker(QObject):
                     dt = now - last_time
                     if dt >= 0.25:
                         inst_speed = (downloaded - last_bytes) / dt
-                        smoothed_speed = 0.7 * smoothed_speed + 0.3 * inst_speed if smoothed_speed > 0 else inst_speed
+                        smoothed_speed = (
+                            0.7 * smoothed_speed + 0.3 * inst_speed
+                            if smoothed_speed > 0
+                            else inst_speed
+                        )
                         last_time = now
                         last_bytes = downloaded
 
@@ -252,9 +287,15 @@ class GgufDownloadWorker(QObject):
 
                         if total_size > 0:
                             pct = min(int(downloaded * 100 / total_size), 99)
-                            self.progress.emit(pct, f"Скачивание {self.item['title']}: {cur_gb:.1f} / {tot_gb:.1f} ГБ ({pct}%) · {speed_mb:.1f} МБ/с")
+                            self.progress.emit(
+                                pct,
+                                f"Скачивание {self.item['title']}: {cur_gb:.1f} / {tot_gb:.1f} ГБ ({pct}%) · {speed_mb:.1f} МБ/с",
+                            )
                         else:
-                            self.progress.emit(-1, f"Скачивание {self.item['title']}: {cur_gb:.1f} ГБ · {speed_mb:.1f} МБ/с")
+                            self.progress.emit(
+                                -1,
+                                f"Скачивание {self.item['title']}: {cur_gb:.1f} ГБ · {speed_mb:.1f} МБ/с",
+                            )
 
             if self._stop_flag:
                 if os.path.exists(part_path):
@@ -281,7 +322,13 @@ class GgufDownloadWorker(QObject):
 # Серверный транслятор через subprocess
 # ============================================================
 class LlamaServerTranslator:
-    def __init__(self, use_gpu: bool = True, n_ctx: int = 2048, model_filename: str = "", n_threads: int = 0):
+    def __init__(
+        self,
+        use_gpu: bool = True,
+        n_ctx: int = 2048,
+        model_filename: str = "",
+        n_threads: int = 0,
+    ):
         self._use_gpu = bool(use_gpu)
         self._n_ctx = n_ctx
         self._model_filename = model_filename
@@ -295,22 +342,26 @@ class LlamaServerTranslator:
     def translate(self, text: str, src_lang: str = "en", dst_lang: str = "ru") -> str:
         if self._proc is None or self._proc.poll() is not None:
             raise RuntimeError("llama-server не запущен")
-            
+
         system_prompt = build_llm_system_prompt(src_lang, dst_lang)
-        
-        body = json.dumps({
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": text}
-            ],
-            "temperature": 0.2,
-            "max_tokens": 512,
-            "stream": False,
-        }).encode("utf-8")
-        
+
+        body = json.dumps(
+            {
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": text},
+                ],
+                "temperature": 0.2,
+                "max_tokens": 512,
+                "stream": False,
+            }
+        ).encode("utf-8")
+
         req = urllib.request.Request(
-            self._url("/v1/chat/completions"), data=body,
-            headers={"Content-Type": "application/json"})
+            self._url("/v1/chat/completions"),
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
         with self._opener.open(req, timeout=60) as r:
             data = json.loads(r.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"].strip()
@@ -319,13 +370,27 @@ class LlamaServerTranslator:
         # Авто-расчет: половина логических ядер, если стоит 0.
         # os.cpu_count() может вернуть None в песочницах/контейнерах — guarded.
         cpu_count = os.cpu_count() or 2
-        effective_threads = self._n_threads if self._n_threads > 0 else max(1, (cpu_count // 2) - 1)
+        effective_threads = (
+            self._n_threads if self._n_threads > 0 else max(1, (cpu_count // 2) - 1)
+        )
 
-        return [get_server_exe(), "-m", model,
-                "-ngl", "99" if self._use_gpu else "0",
-                "-c", str(self._n_ctx), "-np", "1",
-                "-t", str(effective_threads),
-                "--host", "127.0.0.1", "--port", str(self._port)]
+        return [
+            get_server_exe(),
+            "-m",
+            model,
+            "-ngl",
+            "99" if self._use_gpu else "0",
+            "-c",
+            str(self._n_ctx),
+            "-np",
+            "1",
+            "-t",
+            str(effective_threads),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self._port),
+        ]
 
     # backend/llama_server.py -> класс LlamaServerTranslator
 
@@ -333,7 +398,8 @@ class LlamaServerTranslator:
         model = resolve_model_path(self._model_filename)
         if not model or not os.path.isfile(get_server_exe()):
             raise RuntimeError(
-                "Не найден llama\\llama-server.exe или выбранная .gguf-модель")
+                "Не найден llama\\llama-server.exe или выбранная .gguf-модель"
+            )
 
         t_start = time.perf_counter()  # <-- 1. Засекаем старт
 
@@ -343,76 +409,95 @@ class LlamaServerTranslator:
         # ретраим с новым портом до MAX_PORT_RETRIES раз в пределах того же
         # timeout-бюджета.
         MAX_PORT_RETRIES = 3
+        overall_deadline = time.monotonic() + max(0.0, float(timeout))
         last_error = ""
         log_path = None
         for attempt in range(MAX_PORT_RETRIES):
+            if time.monotonic() >= overall_deadline:
+                break
+
             self._port = _free_port()
             log_path = os.path.join(get_data_dir(), "llama_server.log")
             self._log = open(log_path, "w", encoding="utf-8", errors="replace")
             flags = _CREATE_NO_WINDOW if sys.platform == "win32" else 0
             cmd = self._build_cmd(model)
-            self._log.write(f"CMD (attempt {attempt + 1}/{MAX_PORT_RETRIES}): " + " ".join(cmd) + "\n")
+            self._log.write(
+                f"CMD (attempt {attempt + 1}/{MAX_PORT_RETRIES}): "
+                + " ".join(cmd)
+                + "\n"
+            )
             self._log.flush()
             self._proc = subprocess.Popen(
-                cmd, cwd=os.path.dirname(get_server_exe()),
-                stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags)
+                cmd,
+                cwd=os.path.dirname(get_server_exe()),
+                stdout=self._log,
+                stderr=subprocess.STDOUT,
+                creationflags=flags,
+            )
 
             # A3: Job Object теперь возвращает bool. Если False — zombie-protection
             # нарушен, громко варним в лог (не падаем — сервер ещё может работать).
             job_ok = _assign_to_kill_job(self._proc)
             if not job_ok and sys.platform == "win32":
-                print("[llama][warn] Сервер запущен БЕЗ Job Object — "
-                      "при аварийном выходе ScreenTale возможен осиротевший процесс llama-server.exe")
+                print(
+                    "[llama][warn] Сервер запущен БЕЗ Job Object — "
+                    "при аварийном выходе ScreenTale возможен осиротевший процесс llama-server.exe"
+                )
 
-            # Каждая попытка ждёт максимум оставшийся timeout / число попыток,
-            # чтобы суммарный бюджет не превышал исходный timeout.
-            remaining = max(10.0, timeout - (time.perf_counter() - t_start))
-            per_attempt_budget = max(10.0, remaining / max(1, MAX_PORT_RETRIES - attempt))
-            deadline = time.monotonic() + per_attempt_budget
+            # Общий дедлайн на весь start(): живой медленный сервер не убиваем
+            # раньше времени; ретраим порт только при раннем падении процесса.
             died_early = False
-            while time.monotonic() < deadline:
+            while time.monotonic() < overall_deadline:
                 if self._proc.poll() is not None:
                     # Сервер упал. Возможно, из-за занятого порта — пробуем другой.
                     last_error = (
                         f"llama-server завершился (код {self._proc.returncode}). "
-                        f"Смотри {log_path}")
+                        f"Смотри {log_path}"
+                    )
                     died_early = True
                     break
+                remaining = overall_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    with self._opener.open(self._url("/health"), timeout=2) as r:
+                    req_timeout = min(2.0, max(0.2, remaining))
+                    with self._opener.open(
+                        self._url("/health"), timeout=req_timeout
+                    ) as r:
                         if r.status == 200:
-                            # <-- 2. Считаем время, когда сервер полностью готов
                             elapsed = time.perf_counter() - t_start
                             model_name = os.path.basename(model)
-                            print(f"[llama] Модель '{model_name}' загружена в VRAM и готова к работе за {elapsed:.2f} сек!")
+                            print(
+                                f"[llama] Модель '{model_name}' загружена в VRAM и готова к работе за {elapsed:.2f} сек!"
+                            )
                             return
                 except (urllib.error.URLError, OSError):
                     pass
-                time.sleep(0.4)
+                sleep_for = min(0.4, max(0.0, overall_deadline - time.monotonic()))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
 
-            # Если health-чек прошёл — мы бы уже вышли по return выше.
-            # Иначе — закрываем процесс и пробуем снова с новым портом.
             self.close()
+            if (
+                died_early
+                and attempt < MAX_PORT_RETRIES - 1
+                and time.monotonic() < overall_deadline
+            ):
+                print(
+                    f"[llama] сервер упал (попытка {attempt + 1}) — пробуем другой порт"
+                )
+                continue
             if not died_early:
-                # Истёк per-attempt бюджет, сервер жив, но не отвечает на /health.
-                # Это вряд ли проблема порта — выходим с ошибкой.
                 last_error = (
-                    f"llama-server не отвечает на /health за {per_attempt_budget:.0f} сек. "
-                    f"Смотри {log_path}")
-                # Всё же даём один дополнительный шанс с новым портом — вдруг
-                # health-чек блокировался старым подключением.
-                if attempt < MAX_PORT_RETRIES - 1:
-                    print(f"[llama] нет /health за {per_attempt_budget:.0f}с — пробуем другой порт")
-                    continue
-                break
-            else:
-                if attempt < MAX_PORT_RETRIES - 1:
-                    print(f"[llama] сервер упал (попытка {attempt + 1}) — пробуем другой порт")
-                    continue
-                break
+                    f"llama-server не отвечает на /health за {timeout:.0f} сек. "
+                    f"Смотри {log_path}"
+                )
+            break
 
         self.close()
-        raise RuntimeError(last_error or "llama-server не успел запуститься за отведённое время")
+        raise RuntimeError(
+            last_error or "llama-server не успел запуститься за отведённое время"
+        )
 
     def close(self) -> None:
         proc, self._proc = self._proc, None
@@ -434,4 +519,3 @@ class LlamaServerTranslator:
 
     def _url(self, path: str) -> str:
         return f"http://127.0.0.1:{self._port}{path}"
-

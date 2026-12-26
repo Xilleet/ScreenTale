@@ -3,6 +3,7 @@
 Поддерживает стратегии распознавания (Windows OCR / EasyOCR)
 и выполняет захват и обработку экрана без блокировки интерфейса.
 """
+
 import queue
 import re
 import time
@@ -24,11 +25,17 @@ from backend.ocr_engines import (
 def get_screen_scale(bbox: tuple | None = None) -> float:
     """Возвращает точный масштаб экрана (devicePixelRatio) для монитора, на котором находится рамка.
 
+    Должна вызываться из GUI-потока (контракт Qt для screenAt / primaryScreen).
     Решает проблему мультимониторов с разным DPI (например, 4K 150% + 1080p 100%).
     """
     try:
         app = QApplication.instance()
         if not app:
+            return 1.0
+        if QThread.currentThread() is not app.thread():
+            print(
+                "[ocr][warn] get_screen_scale вызвана не из GUI-потока — возвращаю 1.0"
+            )
             return 1.0
 
         if bbox is not None and len(bbox) == 4:
@@ -49,6 +56,7 @@ def get_screen_scale(bbox: tuple | None = None) -> float:
 
     return 1.0
 
+
 def normalize_ocr_text(text: str) -> str:
     r"""Комплексная очистка и нормализация OCR-текста перед переводом.
 
@@ -57,6 +65,7 @@ def normalize_ocr_text(text: str) -> str:
     - Нормализация кавычек, апострофов и тире к стандартным ASCII-символам.
     - Исправление типовой ошибки OCR O->0 в числах.
     """
+
     def _merge_line_breaks(match):
         # Если вокруг переноса CJK-иероглифы (диапазон \u4e00-\u9fff) или кана
         # (\u3040-\u30ff) — склеиваем без пробела (японский/китайский не
@@ -83,8 +92,16 @@ def normalize_ocr_text(text: str) -> str:
 
     # 3. Нормализация кавычек и апострофов к стандарту
     quote_map = {
-        "“": '"', "”": '"', "„": '"', "«": '"', "»": '"',
-        "’": "'", "‘": "'", "`": "'", "‚": "'", "‛": "'",
+        "“": '"',
+        "”": '"',
+        "„": '"',
+        "«": '"',
+        "»": '"',
+        "’": "'",
+        "‘": "'",
+        "`": "'",
+        "‚": "'",
+        "‛": "'",
     }
     for bad, good in quote_map.items():
         text = text.replace(bad, good)
@@ -102,6 +119,7 @@ def normalize_ocr_text(text: str) -> str:
     # 6. Схлопывание лишних пробелов внутри строк
     text = re.sub(r"[ \t]+", " ", text)
     return text.strip()
+
 
 def _preprocess_for_ocr(img: Image.Image) -> tuple[Image.Image, float]:
     """Адаптивное увеличение картинки фильтром Ланцоша для четкости мелких шрифтов.
@@ -158,12 +176,16 @@ class OcrWorker(QThread):
         self._engine: BaseOcrEngine | None = None
         self._tasks: queue.Queue = queue.Queue()
         self._stop_flag = False
-        self._wgc_capture = None       # WgcWindowCapture instance
-        self._capture_hwnd = 0         # HWND окна для захвата
+        self._wgc_capture = None  # WgcWindowCapture instance
+        self._capture_hwnd = 0  # HWND окна для захвата
 
     # ---------- публичный API (потокобезопасно) ----------
-    def read(self, bbox: tuple, context: str = "single") -> None:
-        self._tasks.put(("read", bbox, context))
+    def read(
+        self, bbox: tuple, context: str = "single", dpi_scale: float | None = None
+    ) -> None:
+        if dpi_scale is None:
+            dpi_scale = get_screen_scale(bbox)
+        self._tasks.put(("read", bbox, context, float(dpi_scale)))
 
     def request_gpu(self, use_gpu: bool) -> None:
         """Переключить режим GPU (актуально для EasyOCR)."""
@@ -185,13 +207,17 @@ class OcrWorker(QThread):
         """
         self._tasks.put(("set_capture_target", int(hwnd)))
 
-    def stop(self) -> None:
-        """Остановить поток воркера."""
+    def stop(self, timeout_ms: int = 5000) -> bool:
+        """Мягко остановить поток воркера без принудительного terminate()."""
         self._stop_flag = True
         self._tasks.put(("stop",))
-        if not self.wait(3000):
-            self.terminate()
-            self.wait(1000)
+        if not self.wait(timeout_ms):
+            print(
+                f"[ocr][warn] OcrWorker не завершился за {timeout_ms} мс — "
+                "terminate() не вызывается, чтобы не залочить _winrt_lock / ONNX"
+            )
+            return False
+        return True
 
     # ---------- внутренности (поток воркера) ----------
     def run(self) -> None:
@@ -208,7 +234,8 @@ class OcrWorker(QThread):
             if kind == "stop":
                 break
             if kind == "read":
-                self._do_read(task[1], task[2])
+                dpi_scale = task[3] if len(task) > 3 else 1.0
+                self._do_read(task[1], task[2], dpi_scale)
             elif kind == "set_gpu":
                 self._do_set_gpu(task[1])
             elif kind == "set_engine":
@@ -225,7 +252,7 @@ class OcrWorker(QThread):
             self._wgc_capture = None
 
         if self._engine is not None:
-            self._engine.unload()   
+            self._engine.unload()
 
     def _do_set_language(self, src_lang: str) -> None:
         # Любая ошибка внутри (нет пакета Windows OCR, EasyOCR не принимает BCP-47,
@@ -258,7 +285,9 @@ class OcrWorker(QThread):
                 # ВАЖНО: если мы уже на RapidOCR — не делаем лишний reinit
                 # (RapidOcrEngine.load() игнорирует параметр lang, ре-инит бесполезен).
                 # Регрессия: см. tests/test_ocr_worker.py::test_do_set_language_no_dead_branch.
-                print(f"[ocr] В Windows нет пакета OCR [{win_tag}] -> авто-переход на RapidOCR!")
+                print(
+                    f"[ocr] В Windows нет пакета OCR [{win_tag}] -> авто-переход на RapidOCR!"
+                )
                 if self._active_engine_name != "rapidocr":
                     rapid_engine = RapidOcrEngine(direction=self._preferred_direction)
                     if rapid_engine.is_available():
@@ -267,7 +296,9 @@ class OcrWorker(QThread):
                             self._engine.unload()
                         self._engine = rapid_engine
                         self._active_engine_name = "rapidocr"
-                        self.state_changed.emit("ok", "RapidOCR: активен (авто-переход)")
+                        self.state_changed.emit(
+                            "ok", "RapidOCR: активен (авто-переход)"
+                        )
                         self.engine_changed.emit("rapidocr")
                     else:
                         self.state_changed.emit(
@@ -318,12 +349,16 @@ class OcrWorker(QThread):
                     self._engine = win_engine
                     self._active_engine_name = "windows"
                     self.state_changed.emit("ok", f"Windows OCR: активен ({win_tag})")
-                    self.gpu_result.emit(True, False, "Windows OCR работает нативно в ОС")
+                    self.gpu_result.emit(
+                        True, False, "Windows OCR работает нативно в ОС"
+                    )
                     self.engine_changed.emit("windows")
                     print(f"[ocr] Windows OCR успешно инициализирован ({win_tag})")
                     return
                 else:
-                    print(f"[ocr] Windows OCR: нет пакета [{win_tag}], авто-откат на RapidOCR")
+                    print(
+                        f"[ocr] Windows OCR: нет пакета [{win_tag}], авто-откат на RapidOCR"
+                    )
             engine_name = "rapidocr"
 
         # 2. Легковесный RapidOCR (ONNX / Азия / Tategaki)
@@ -345,7 +380,8 @@ class OcrWorker(QThread):
         easy_engine = EasyOcrEngine()
         if easy_engine.is_available():
             try:
-                easy_engine.load(use_gpu=use_gpu, lang="en")
+                easy_lang = self._src_lang or "en"
+                easy_engine.load(use_gpu=use_gpu, lang=easy_lang)
                 self._engine = easy_engine
                 self._active_engine_name = "easyocr"
                 # D6: ранее CPU-режим эмитил state "off" — по контракту
@@ -358,7 +394,7 @@ class OcrWorker(QThread):
                 )
                 self.gpu_result.emit(True, use_gpu, "")
                 self.engine_changed.emit("easyocr")
-                print(f"[ocr] EasyOCR загружен (gpu={use_gpu})")
+                print(f"[ocr] EasyOCR загружен (gpu={use_gpu}, lang={easy_lang})")
                 return
             except Exception as e:
                 self.state_changed.emit("error", f"Ошибка EasyOCR: {e}")
@@ -373,7 +409,9 @@ class OcrWorker(QThread):
             self._init_engine("easyocr", use_gpu)
         else:
             # Для Windows OCR GPU не требуется
-            self.gpu_result.emit(True, False, "Windows OCR использует нативные API Windows")
+            self.gpu_result.emit(
+                True, False, "Windows OCR использует нативные API Windows"
+            )
 
     def _do_set_capture_target(self, hwnd: int) -> None:
         """включить/выключить WGC window-targeted capture."""
@@ -389,8 +427,11 @@ class OcrWorker(QThread):
 
         try:
             from backend.wgc_capture import WgcWindowCapture, is_wgc_available
+
             if not is_wgc_available():
-                print("[ocr] windows-capture не установлен — WGC недоступен, остаюсь на ImageGrab")
+                print(
+                    "[ocr] windows-capture не установлен — WGC недоступен, остаюсь на ImageGrab"
+                )
                 return
             cap = WgcWindowCapture(hwnd, min_interval_ms=100)
             if cap.start():
@@ -400,18 +441,23 @@ class OcrWorker(QThread):
             else:
                 print(f"[ocr] WGC не стартовал для hwnd={hwnd} — ImageGrab fallback")
         except Exception as e:
-            print(f"[ocr] ошибка инициализации WGC для hwnd={hwnd}: {e} — ImageGrab fallback")
+            print(
+                f"[ocr] ошибка инициализации WGC для hwnd={hwnd}: {e} — ImageGrab fallback"
+            )
 
-    def _do_read(self, bbox: tuple, context: str) -> None:
+    def _do_read(self, bbox: tuple, context: str, dpi_scale: float = 1.0) -> None:
         if self._engine is None:
             self.read_result.emit(
-                bbox, "[OCR-модель ещё не готова, подождите несколько секунд]", [], context
+                bbox,
+                "[OCR-модель ещё не готова, подождите несколько секунд]",
+                [],
+                context,
             )
             return
 
         try:
             left, top, right, bottom = bbox
-            dpi_scale = get_screen_scale(bbox)
+            dpi_scale = float(dpi_scale)
             physical = (
                 int(left * dpi_scale),
                 int(top * dpi_scale),
@@ -421,24 +467,47 @@ class OcrWorker(QThread):
 
             # WGC window-targeted capture (если активирован).
             # Overlay НЕ попадает в кадр — self-feeding исключён.
-            # Fallback на ImageGrab если WGC недоступен или кадра ещё нет.
+            # При активном WGC НЕ откатываемся на ImageGrab, иначе захватим
+            # собственный оверлей ScreenTale.
+            wgc_active = self._wgc_capture is not None and self._capture_hwnd != 0
             img = None
-            if self._wgc_capture is not None and self._capture_hwnd != 0:
+            if wgc_active:
                 try:
                     from backend.wgc_capture import screen_to_window_physical
                     from backend.window_tracker import get_window_exact_rect
+
+                    # Если WGC только что стартовал, коротко ждём первый кадр (до 300 мс).
+                    if not self._wgc_capture.has_frame():
+                        deadline = time.monotonic() + 0.3
+                        while (
+                            not self._stop_flag
+                            and not self._wgc_capture.has_frame()
+                            and time.monotonic() < deadline
+                        ):
+                            time.sleep(0.025)
+
+                    # get_window_exact_rect возвращает физические пиксели (DWM) —
+                    # screen_to_window_physical переводит в них только bbox.
                     win_rect = get_window_exact_rect(self._capture_hwnd)
                     if win_rect is not None:
                         rel_physical = screen_to_window_physical(
-                            bbox, win_rect, dpi_scale)
+                            bbox, win_rect, dpi_scale
+                        )
                         img = self._wgc_capture.crop_region(rel_physical)
                 except Exception as e:
-                    print(f"[ocr] WGC crop failed: {e} — ImageGrab fallback")
+                    print(f"[ocr] WGC crop failed: {e}")
                     img = None
 
-            if img is None:
-                # Fallback: desktop capture через ImageGrab.
-                # 1. Захват экрана (all_screens=True для мультимониторов)
+                if img is None:
+                    print(
+                        "[ocr] WGC активен, но кадр недоступен — ImageGrab пропущен (защита от self-feeding)"
+                    )
+                    self.read_result.emit(
+                        bbox, "[WGC: кадр окна ещё не готов]", [], context
+                    )
+                    return
+            else:
+                # Desktop capture через ImageGrab (когда WGC не активирован).
                 img = ImageGrab.grab(bbox=physical, all_screens=True)
 
             # 2. Адаптивная подготовка размера кадра
@@ -468,11 +537,13 @@ class OcrWorker(QThread):
                     [int(left + p[0] / total_scale), int(top + p[1] / total_scale)]
                     for p in b.get("polygon", [])
                 ]
-                screen_blocks.append({
-                    "text": b["text"],
-                    "rect": abs_rect,
-                    "polygon": abs_poly,
-                })
+                screen_blocks.append(
+                    {
+                        "text": b["text"],
+                        "rect": abs_rect,
+                        "polygon": abs_poly,
+                    }
+                )
 
             print(
                 f"[ocr:{self._active_engine_name}] {latency_ms:.1f} ms | "

@@ -53,6 +53,8 @@
   "ui.general.autocopy_hint": "Translation result is always available via Ctrl+V.",
   "ui.general.streamer_mode": "Streamer Mode (Hide from OBS & Screenshots)",
   "ui.general.streamer_hint": "When enabled — overlay is visible only to you, hidden from streams and screenshots.",
+  "ui.general.inplace_mouse": "Mouse Controls in In-Place (MMB / RMB)",
+  "ui.general.inplace_mouse_hint": "While translation plates are visible: MMB — point-translate under cursor, RMB — dismiss plates. Uses global Windows mouse polling.",
   "ui.general.adaptive_opacity": "Adaptive Background Opacity",
   "ui.general.adaptive_opacity_hint": "The backdrop darkens on light backgrounds and clears on dark ones — the text stays readable. The slider above sets the floor opacity.",
 

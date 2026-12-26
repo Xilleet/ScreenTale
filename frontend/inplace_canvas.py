@@ -1,4 +1,5 @@
 """Полноэкранный прозрачный сквозной холст (AR-Canvas) для замещения текста."""
+
 import ctypes
 import math
 import sys
@@ -12,7 +13,9 @@ from PySide6.QtCore import (
     QPoint,
     QPropertyAnimation,
     QRect,
+    QRunnable,
     Qt,
+    QThreadPool,
     QTimer,
     Signal,
 )
@@ -27,7 +30,7 @@ class InPlaceBlock:
     bg_color: QColor
     font_size: int
     angle: float = 0.0
-    text_opacity: float = 1.0   # 0.0..1.0, применяется к цвету текста в paintEvent
+    text_opacity: float = 1.0  # 0.0..1.0, применяется к цвету текста в paintEvent
 
 
 def _is_cjk_single(ch: str) -> bool:
@@ -43,10 +46,18 @@ def _is_cjk_single(ch: str) -> bool:
     try:
         name = unicodedata.name(ch, "")
         upper = name.upper()
-        return any(s in upper for s in (
-            "HIRAGANA", "KATAKANA", "HANGUL", "CJK", "IDEOGRAPHIC",
-            "BOPOMOFO", "YI",
-        ))
+        return any(
+            s in upper
+            for s in (
+                "HIRAGANA",
+                "KATAKANA",
+                "HANGUL",
+                "CJK",
+                "IDEOGRAPHIC",
+                "BOPOMOFO",
+                "YI",
+            )
+        )
     except ValueError:
         return False
 
@@ -100,7 +111,9 @@ def cluster_lines(blocks: list[dict], max_v_gap_ratio: float = 1.15) -> list[dic
             # А. Проверяем слова на одной горизонтальной строке
             v_overlap = max(0, min(cy + ch, by + bh) - max(cy, by))
             h_gap = bx - (cx + cw)
-            same_line = (v_overlap >= 0.6 * min(ch, bh)) and (-5 <= h_gap <= 2.0 * avg_h)
+            same_line = (v_overlap >= 0.6 * min(ch, bh)) and (
+                -5 <= h_gap <= 2.0 * avg_h
+            )
 
             # Б. Проверяем следующую строку того же абзаца/баббла
             h_left = max(cx, bx)
@@ -130,11 +143,9 @@ def cluster_lines(blocks: list[dict], max_v_gap_ratio: float = 1.15) -> list[dic
                 break
 
         if not placed:
-            clusters.append({
-                "texts": [b["text"]],
-                "blocks": [b],
-                "rect": list(b["rect"])
-            })
+            clusters.append(
+                {"texts": [b["text"]], "blocks": [b], "rect": list(b["rect"])}
+            )
 
     # Ограничиваем максимальное количество одновременных плашек до разумных 12
     # (отсекая мелкие паразитные кнопки по краям)
@@ -153,22 +164,47 @@ def cluster_lines(blocks: list[dict], max_v_gap_ratio: float = 1.15) -> list[dic
         for c in clusters
     ]
 
+
+def _get_rect_scale(rect: QRect) -> float:
+    """Возвращает devicePixelRatio монитора под логическим rect."""
+    try:
+        app = QApplication.instance()
+        if not app:
+            return 1.0
+        screen = app.screenAt(rect.center()) or app.primaryScreen()
+        if screen is not None:
+            return float(screen.devicePixelRatio())
+    except Exception:
+        pass
+    return 1.0
+
+
 def sample_background_color(rect: QRect) -> QColor:
-    """Замеряет цвет фона по 4 углам с отступом 3px (Хамелеон)."""
+    """Замеряет цвет фона по 4 углам с отступом 3 логических px."""
     try:
         x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
         if w < 10 or h < 10:
             return QColor(20, 20, 24, 235)
 
-        crop = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
-        cw, ch = crop.size
+        # ImageGrab работает в физических пикселях — масштабируем bbox и отступ.
+        scale = _get_rect_scale(rect)
+        px = int(x * scale)
+        py = int(y * scale)
+        px2 = int((x + w) * scale)
+        py2 = int((y + h) * scale)
+        if px2 - px < 2 or py2 - py < 2:
+            return QColor(20, 20, 24, 235)
 
-        # 4 точки с отступом в 3 пикселя внутрь
+        crop = ImageGrab.grab(bbox=(px, py, px2, py2), all_screens=True)
+        cw, ch = crop.size
+        inset = max(1, round(3 * scale))
+
+        # 4 точки с отступом внутрь (масштабированным под DPI)
         c_pts = [
-            (min(3, cw - 1), min(3, ch - 1)),
-            (max(0, cw - 4), min(3, ch - 1)),
-            (min(3, cw - 1), max(0, ch - 4)),
-            (max(0, cw - 4), max(0, ch - 4)),
+            (min(inset, cw - 1), min(inset, ch - 1)),
+            (max(0, cw - 1 - inset), min(inset, ch - 1)),
+            (min(inset, cw - 1), max(0, ch - 1 - inset)),
+            (max(0, cw - 1 - inset), max(0, ch - 1 - inset)),
         ]
         r = sum(crop.getpixel(p)[0] for p in c_pts) // 4
         g = sum(crop.getpixel(p)[1] for p in c_pts) // 4
@@ -178,7 +214,9 @@ def sample_background_color(rect: QRect) -> QColor:
         return QColor(20, 20, 24, 240)
 
 
-def find_optimal_font_size(text: str, max_w: int, max_h: int, min_sz: int = 9, max_sz: int = 40) -> int:
+def find_optimal_font_size(
+    text: str, max_w: int, max_h: int, min_sz: int = 9, max_sz: int = 40
+) -> int:
     """Бинарный поиск идеального кегля шрифта под рамку за O(log N)."""
     best = min_sz
     low, high = min_sz, max_sz
@@ -187,7 +225,9 @@ def find_optimal_font_size(text: str, max_w: int, max_h: int, min_sz: int = 9, m
         mid = (low + high) // 2
         metrics = QFontMetrics(QFont("Segoe UI", mid, QFont.Weight.Bold))
         # Считаем высоту с учетом переноса слов
-        rect = metrics.boundingRect(QRect(0, 0, max_w, 0), Qt.TextFlag.TextWordWrap, text)
+        rect = metrics.boundingRect(
+            QRect(0, 0, max_w, 0), Qt.TextFlag.TextWordWrap, text
+        )
 
         if rect.height() <= max_h and rect.width() <= max_w:
             best = mid
@@ -198,11 +238,71 @@ def find_optimal_font_size(text: str, max_w: int, max_h: int, min_sz: int = 9, m
     return best
 
 
+class _BgSampleTask(QRunnable):
+    """Фоновый «Хамелеон»: один общий ImageGrab.grab() на все плашки."""
+
+    DEFAULT_RGBA = (20, 20, 24, 245)
+
+    def __init__(self, seq: int, rect_specs: list, report_ready):
+        super().__init__()
+        self._seq = seq
+        self._rect_specs = rect_specs  # [(px, py, px2, py2, inset) | None, ...]
+        self._report_ready = report_ready
+
+    def run(self):
+        colors = [self.DEFAULT_RGBA] * len(self._rect_specs)
+        valid = [s for s in self._rect_specs if s is not None]
+        if valid:
+            try:
+                ux0 = min(s[0] for s in valid)
+                uy0 = min(s[1] for s in valid)
+                ux1 = max(s[2] for s in valid)
+                uy1 = max(s[3] for s in valid)
+                if ux1 - ux0 >= 2 and uy1 - uy0 >= 2:
+                    crop = ImageGrab.grab(bbox=(ux0, uy0, ux1, uy1), all_screens=True)
+                    cw, ch = crop.size
+                    for idx, spec in enumerate(self._rect_specs):
+                        if spec is None:
+                            continue
+                        px, py, px2, py2, inset = spec
+                        rx0, ry0 = px - ux0, py - uy0
+                        rx1, ry1 = px2 - ux0, py2 - uy0
+                        pts = [
+                            (
+                                max(0, min(cw - 1, rx0 + inset)),
+                                max(0, min(ch - 1, ry0 + inset)),
+                            ),
+                            (
+                                max(0, min(cw - 1, rx1 - 1 - inset)),
+                                max(0, min(ch - 1, ry0 + inset)),
+                            ),
+                            (
+                                max(0, min(cw - 1, rx0 + inset)),
+                                max(0, min(ch - 1, ry1 - 1 - inset)),
+                            ),
+                            (
+                                max(0, min(cw - 1, rx1 - 1 - inset)),
+                                max(0, min(ch - 1, ry1 - 1 - inset)),
+                            ),
+                        ]
+                        r = sum(crop.getpixel(p)[0] for p in pts) // 4
+                        g = sum(crop.getpixel(p)[1] for p in pts) // 4
+                        b = sum(crop.getpixel(p)[2] for p in pts) // 4
+                        colors[idx] = (r, g, b, 245)
+            except Exception:
+                pass
+        try:
+            self._report_ready(self._seq, colors)
+        except RuntimeError:
+            pass
+
+
 class InPlaceCanvas(QWidget):
     """Невидимый полноэкранный слой поверх рабочего стола и игр."""
-    
+
     # Сигнал точечного клика с координатами мыши (X, Y)
     point_translate_requested = Signal(QPoint)
+    _bg_colors_ready = Signal(int, object)
 
     def __init__(self):
         super().__init__()
@@ -221,6 +321,9 @@ class InPlaceCanvas(QWidget):
             self.setGeometry(screen.virtualGeometry())
 
         self.active_blocks: list[InPlaceBlock] = []
+        self._bg_seq = 0
+        self._pending_blocks: list[InPlaceBlock] = []
+        self._bg_colors_ready.connect(self._on_bg_colors_ready)
 
         # Таймер автоматического скрытия перевода через 10 секунд бездействия
         self._fade_timer = QTimer(self)
@@ -232,24 +335,48 @@ class InPlaceCanvas(QWidget):
         # скрыт и active_blocks пуст. Теперь стартуем по требованию из
         # display_structured_translation и останавливаем в clear() /
         # fade_out_and_clear — экономим CPU в простое.
+        self._mouse_actions_enabled = True
+        self._was_m_down = False
         self._mouse_timer = QTimer(self)
         self._mouse_timer.setInterval(25)
         self._mouse_timer.timeout.connect(self._check_mouse_actions)
-        # НЕ стартуем здесь — запустится при первой показанной плашке.
+        # НЕ стартуем здесь — запустится при первой показанной плашке (если включено).
 
+        self._current_capture_visibility = False
+        self._affinity_applied_hwnd = None
+        self._affinity_applied_value = None
+        self._styles_applied_hwnd = None
         # Окно видно глазам, но для захвата экрана (OCR / ImageGrab) оно невидимо!
+        # Сам SetWindowDisplayAffinity применится в showEvent (без раннего winId()).
         self.set_capture_visibility(False)
 
+    def set_mouse_actions_enabled(self, enabled: bool):
+        """Включает/выключает глобальный поллинг ПКМ/СКМ через GetAsyncKeyState."""
+        self._mouse_actions_enabled = bool(enabled)
+        if not self._mouse_actions_enabled:
+            if self._mouse_timer.isActive():
+                self._mouse_timer.stop()
+            self._was_m_down = False
+        elif self.active_blocks and not self._mouse_timer.isActive():
+            self._mouse_timer.start()
+
     def _check_mouse_actions(self):
-        """Слушает клики мыши: 
+        """ГЛОБАЛЬНО опрашивает клики мыши (Win32 GetAsyncKeyState, 25 мс),
+        пока холст видим и на нём есть активные плашки:
         - ПКМ (0x02): мгновенно убирает перевод с экрана.
-        - СКМ / Колесико (0x04): запрашивает точечный перевод фразы под курсором!
+        - СКМ / Колёсико (0x04): запрашивает точечный перевод под курсором.
+
+        Не срабатывает при скрытом холсте (например, Alt+Tab из игры) и может
+        быть полностью отключён настройкой inplace_mouse_actions.
         """
-        if sys.platform != "win32":
+        if sys.platform != "win32" or not self._mouse_actions_enabled:
+            return
+        if not self.isVisible() or not self.active_blocks:
+            self._was_m_down = False
             return
 
         user32 = ctypes.windll.user32
-        
+
         # 0x02 = VK_RBUTTON (ПКМ)
         is_r_down = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
         # 0x04 = VK_MBUTTON (Клик на Колесико / СКМ)
@@ -261,16 +388,20 @@ class InPlaceCanvas(QWidget):
 
         # 2. Клик на СКМ (Колесико) триггерит точечный перевод под курсором
         # Защита от спама (срабатывает ровно один раз на нажатие, пока не отпустишь)
-        if is_m_down and not getattr(self, "_was_m_down", False):
+        if is_m_down and not self._was_m_down:
             pos = QCursor.pos()
             print(f"[inplace] Сработал СКМ (Колесико) в точке ({pos.x()}, {pos.y()})")
             self.point_translate_requested.emit(pos)
 
         self._was_m_down = is_m_down
 
-    def display_structured_translation(self, clusters: list[dict], translated_texts: list[str],
-                                        text_opacity: float = 1.0):
-        """Отрисовывает каждый независимый кластер на экране СВОЁЙ собственной плашкой!
+    def display_structured_translation(
+        self,
+        clusters: list[dict],
+        translated_texts: list[str],
+        text_opacity: float = 1.0,
+    ):
+        """Готовит плашки и запускает фоновый замер цвета фона (1 общий ImageGrab).
 
         text_opacity (0.0..1.0) применяется только к цвету текста, не к подложке —
         позволяет опускать фон, сохраняя читаемость перевода.
@@ -280,6 +411,7 @@ class InPlaceCanvas(QWidget):
 
         text_alpha = max(0.0, min(1.0, float(text_opacity)))
         new_blocks = []
+        rect_specs = []
 
         for i, c in enumerate(clusters):
             txt = translated_texts[i].strip() if i < len(translated_texts) else ""
@@ -300,10 +432,6 @@ class InPlaceCanvas(QWidget):
                     if abs(calc_angle) >= 1.5:
                         angle = calc_angle
 
-            # Замер цвета фона «Хамелеон»
-            bg_color = sample_background_color(padded_rect)
-            bg_color.setAlpha(245)
-
             # Автоподбор шрифта
             font_size = find_optimal_font_size(
                 txt, padded_rect.width() - 12, padded_rect.height() - 8
@@ -319,22 +447,66 @@ class InPlaceCanvas(QWidget):
             if calc_rect.height() + 10 > padded_rect.height():
                 padded_rect.setHeight(calc_rect.height() + 10)
 
+            # Переводим rect в физические px на GUI-потоке; сам grab уходит в фон.
+            x, y, w, h = (
+                padded_rect.x(),
+                padded_rect.y(),
+                padded_rect.width(),
+                padded_rect.height(),
+            )
+            if w >= 10 and h >= 10:
+                scale = _get_rect_scale(padded_rect)
+                px, py = int(x * scale), int(y * scale)
+                px2, py2 = int((x + w) * scale), int((y + h) * scale)
+                inset = max(1, round(3 * scale))
+                rect_specs.append(
+                    (px, py, px2, py2, inset)
+                    if (px2 - px >= 2 and py2 - py >= 2)
+                    else None
+                )
+            else:
+                rect_specs.append(None)
+
             new_blocks.append(
                 InPlaceBlock(
                     rect=padded_rect,
                     text=txt,
-                    bg_color=bg_color,
+                    bg_color=QColor(20, 20, 24, 245),
                     font_size=font_size,
                     angle=angle,
                     text_opacity=text_alpha,
                 )
             )
 
-            # Останавливаем затухание, если оно шло в этот момент
-            if hasattr(self, "_anim_out") and self._anim_out.state() == QPropertyAnimation.State.Running:
-                self._anim_out.stop()
-            self._is_fading_out = False
+        if not new_blocks:
+            return
 
+        # Останавливаем затухание, если оно шло в этот момент
+        if (
+            hasattr(self, "_anim_out")
+            and self._anim_out.state() == QPropertyAnimation.State.Running
+        ):
+            self._anim_out.stop()
+        self._is_fading_out = False
+
+        self._bg_seq += 1
+        self._pending_blocks = new_blocks
+        task = _BgSampleTask(self._bg_seq, rect_specs, self._bg_colors_ready.emit)
+        QThreadPool.globalInstance().start(task)
+
+    def _on_bg_colors_ready(self, seq: int, colors: list):
+        """Слот GUI-потока: подставляет цвета фона и показывает плашки."""
+        if seq != self._bg_seq:
+            return
+        blocks = self._pending_blocks
+        self._pending_blocks = []
+        if not blocks:
+            return
+        for block, rgba in zip(blocks, colors):
+            block.bg_color = QColor(*rgba)
+        self._present_blocks(blocks)
+
+    def _present_blocks(self, new_blocks: list[InPlaceBlock]):
         print(f"[inplace] Отрисовано независимых плашек: {len(new_blocks)}")
         self.active_blocks = new_blocks
 
@@ -361,8 +533,8 @@ class InPlaceCanvas(QWidget):
         self._anim_in.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim_in.start()
 
-        # F5: запускаем mouse_timer только когда есть что слушать.
-        if not self._mouse_timer.isActive():
+        # F5: запускаем mouse_timer только когда есть что слушать и функция включена.
+        if self._mouse_actions_enabled and not self._mouse_timer.isActive():
             self._mouse_timer.start()
 
         self._fade_timer.start(12000)
@@ -388,6 +560,8 @@ class InPlaceCanvas(QWidget):
 
     def clear(self):
         """Очистить холст."""
+        self._bg_seq += 1
+        self._pending_blocks.clear()
         self.active_blocks.clear()
         # F5: останавливаем mouse_timer в простое — некого слушать.
         # _fade_timer останавливаем тоже, иначе он мог бы стрельнуть
@@ -401,43 +575,66 @@ class InPlaceCanvas(QWidget):
 
     def set_capture_visibility(self, visible_to_capture: bool):
         """Переключает видимость для сторонних программ (ShareX, OBS) на лету со строгой типизацией x64."""
-        
-        # Защита от холостых и повторных вызовов
-        if getattr(self, "_current_capture_visibility", None) == visible_to_capture:
-            return  # Состояние не изменилось — выходим без спама!
-        self._current_capture_visibility = visible_to_capture
+        self._current_capture_visibility = bool(visible_to_capture)
 
         if sys.platform != "win32":
             return
+        # Не форсируем создание нативного HWND до showEvent: иначе при смене
+        # флагов или пересоздании окна affinity потеряется.
+        if not self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            return
+        self._apply_capture_affinity()
+
+    def _apply_capture_affinity(self):
+        """Применяет SetWindowDisplayAffinity к текущему HWND (идемпотентно для пары hwnd+state)."""
+        if sys.platform != "win32":
+            return
+        desired = bool(getattr(self, "_current_capture_visibility", False))
         try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            if (
+                getattr(self, "_affinity_applied_hwnd", None) == hwnd
+                and getattr(self, "_affinity_applied_value", None) == desired
+            ):
+                return
+
             user32 = ctypes.windll.user32
             user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
             user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
 
-            hwnd = int(self.winId())
             # 0x00000000 = WDA_NONE (видно ShareX и OBS)
             # 0x00000011 = WDA_EXCLUDEFROMCAPTURE (скрыто от скриншотов)
-            affinity = 0x00000000 if visible_to_capture else 0x00000011
-            ok = user32.SetWindowDisplayAffinity(hwnd, affinity)
-            
-            status_text = "ВЫКЛЮЧЕНА (ShareX ВИДИТ плашку)" if visible_to_capture else "ВКЛЮЧЕНА (Плашка СКРЫТА от ShareX/OBS)"
-            print(f"[inplace] Защита от захвата: {status_text} | результат Windows API: {bool(ok)}")
+            affinity = 0x00000000 if desired else 0x00000011
+            ok = bool(user32.SetWindowDisplayAffinity(hwnd, affinity))
+
+            if ok:
+                self._affinity_applied_hwnd = hwnd
+                self._affinity_applied_value = desired
+            else:
+                # Не кэшируем неудачу — повторим при следующем showEvent/переключении.
+                self._affinity_applied_hwnd = None
+                self._affinity_applied_value = None
+
+            status_text = (
+                "ВЫКЛЮЧЕНА (ShareX ВИДИТ плашку)"
+                if desired
+                else "ВКЛЮЧЕНА (Плашка СКРЫТА от ShareX/OBS)"
+            )
+            print(
+                f"[inplace] Защита от захвата: {status_text} | результат Windows API: {ok}"
+            )
         except Exception as e:
             print(f"[inplace] Ошибка переключения защиты захвата: {e}")
 
-    _WIN32_STYLES_APPLIED = False
-
     def _apply_win32_overlay_styles(self):
-        """Добавляет WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE к окну.
-
-        Вызывается из showEvent (HWND уже создан). Идемпотентно — если стили
-        уже применены.
-        """
-        if sys.platform != "win32" or self._WIN32_STYLES_APPLIED:
+        """Добавляет WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE к текущему HWND."""
+        if sys.platform != "win32":
             return
         try:
             hwnd = int(self.winId())
-            if not hwnd:
+            if not hwnd or getattr(self, "_styles_applied_hwnd", None) == hwnd:
                 return
 
             user32 = ctypes.windll.user32
@@ -449,19 +646,28 @@ class InPlaceCanvas(QWidget):
             WS_EX_TOOLWINDOW = 0x00000080
 
             ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            new_style = ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+            new_style = (
+                ex_style
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+            )
             if new_style != ex_style:
                 user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
-                print("[inplace] Win32 overlay styles применены: "
-                      "WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE")
-            self._WIN32_STYLES_APPLIED = True
+                print(
+                    "[inplace] Win32 overlay styles применены: "
+                    "WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE"
+                )
+            self._styles_applied_hwnd = hwnd
         except Exception as e:
             print(f"[inplace] Ошибка применения Win32 overlay styles: {e}")
 
     def showEvent(self, event):
-        """Применяем Win32 styles при первом показе (HWND уже создан)."""
+        """Применяем Win32 styles и capture affinity к актуальному HWND."""
         super().showEvent(event)
         self._apply_win32_overlay_styles()
+        self._apply_capture_affinity()
 
     def paintEvent(self, event):
         """Отрисовка плашек перевода на холсте с поддержкой пространственного наклона."""
@@ -498,7 +704,9 @@ class InPlaceCanvas(QWidget):
 
             # 6. Рисуем текст перевода (он автоматически повернётся вместе с холстом!)
             # text_opacity применяется только к цвету текста — не к подложке.
-            text_alpha_byte = max(0, min(255, int(255 * getattr(b, "text_opacity", 1.0))))
+            text_alpha_byte = max(
+                0, min(255, int(255 * getattr(b, "text_opacity", 1.0)))
+            )
             p.setPen(QColor(245, 240, 235, text_alpha_byte))
             p.setFont(QFont("Segoe UI", b.font_size, QFont.Weight.Bold))
             p.drawText(

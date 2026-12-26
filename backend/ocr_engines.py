@@ -1,4 +1,5 @@
 """Стратегии OCR-движков для ScreenTale с поддержкой координат (In-Place)."""
+
 import gc
 import os
 import sys
@@ -17,6 +18,7 @@ from backend.logging_setup import vlog
 # Проверка наличия WinRT / winocr
 try:
     import winocr
+
     HAS_WINOCR = True
 except ImportError:
     winocr = None
@@ -25,6 +27,7 @@ except ImportError:
 # Проверка импорта rapidocr
 try:
     from rapidocr_onnxruntime import RapidOCR
+
     HAS_RAPIDOCR = True
 except ImportError:
     RapidOCR = None
@@ -56,12 +59,10 @@ class BaseOcrEngine(ABC):
     display_name: str = "Base OCR"
 
     @abstractmethod
-    def is_available(self) -> bool:
-        ...
+    def is_available(self) -> bool: ...
 
     @abstractmethod
-    def load(self, use_gpu: bool = False, lang: str = "en") -> bool:
-        ...
+    def load(self, use_gpu: bool = False, lang: str = "en") -> bool: ...
 
     @abstractmethod
     def read(self, img: Image.Image) -> str:
@@ -74,7 +75,13 @@ class BaseOcrEngine(ABC):
         """
         text = self.read(img)
         w, h = img.size
-        return text, [{"text": text, "rect": (0, 0, w, h), "polygon": [[0, 0], [w, 0], [w, h], [0, h]]}]
+        return text, [
+            {
+                "text": text,
+                "rect": (0, 0, w, h),
+                "polygon": [[0, 0], [w, 0], [w, h], [0, h]],
+            }
+        ]
 
     def get_installed_languages(self) -> list[str]:
         return ["en"]
@@ -117,17 +124,21 @@ class WindowsOcrEngine(BaseOcrEngine):
         # поддержка для китайского/корейского/испанского и т.д.
         if "-" not in lang:
             from backend.languages import get_win_ocr_tag
+
             tag = get_win_ocr_tag(lang)
         else:
             tag = lang
 
-        if tag in _lang_cache:
-            if _lang_cache[tag]:
-                return (True, "")
-            cmd = f'Add-WindowsCapability -Online -Name "Language.OCR~~~{tag}~0.0.1.0"'
-            return (False, f"В Windows не установлен пакет OCR для [{tag}].\nКоманда: {cmd}")
-
         with _winrt_lock:
+            if tag in _lang_cache:
+                if _lang_cache[tag]:
+                    return (True, "")
+                cmd = f'Add-WindowsCapability -Online -Name "Language.OCR~~~{tag}~0.0.1.0"'
+                return (
+                    False,
+                    f"В Windows не установлен пакет OCR для [{tag}].\nКоманда: {cmd}",
+                )
+
             try:
                 win_lang = Language(tag)
                 supported = bool(WinrtOcrEngine.is_language_supported(win_lang))
@@ -168,7 +179,13 @@ class WindowsOcrEngine(BaseOcrEngine):
                 if not isinstance(res, dict):
                     t = str(res).strip()
                     w, h = img.size
-                    return t, [{"text": t, "rect": (0, 0, w, h), "polygon": [[0, 0], [w, 0], [w, h], [0, h]]}]
+                    return t, [
+                        {
+                            "text": t,
+                            "rect": (0, 0, w, h),
+                            "polygon": [[0, 0], [w, 0], [w, h], [0, h]],
+                        }
+                    ]
 
                 full_text = res.get("text", "").strip()
                 lines = res.get("lines", [])
@@ -184,23 +201,31 @@ class WindowsOcrEngine(BaseOcrEngine):
                     if words and "bounding_rect" in words[0]:
                         x1 = min(w["bounding_rect"]["x"] for w in words)
                         y1 = min(w["bounding_rect"]["y"] for w in words)
-                        x2 = max(w["bounding_rect"]["x"] + w["bounding_rect"]["width"] for w in words)
-                        y2 = max(w["bounding_rect"]["y"] + w["bounding_rect"]["height"] for w in words)
+                        x2 = max(
+                            w["bounding_rect"]["x"] + w["bounding_rect"]["width"]
+                            for w in words
+                        )
+                        y2 = max(
+                            w["bounding_rect"]["y"] + w["bounding_rect"]["height"]
+                            for w in words
+                        )
                         w_box = max(1, x2 - x1)
                         h_box = max(1, y2 - y1)
                     else:
                         continue
 
-                    blocks.append({
-                        "text": line_text,
-                        "rect": (int(x1), int(y1), int(w_box), int(h_box)),
-                        "polygon": [
-                            [int(x1), int(y1)],
-                            [int(x1 + w_box), int(y1)],
-                            [int(x1 + w_box), int(y1 + h_box)],
-                            [int(x1), int(y1 + h_box)],
-                        ],
-                    })
+                    blocks.append(
+                        {
+                            "text": line_text,
+                            "rect": (int(x1), int(y1), int(w_box), int(h_box)),
+                            "polygon": [
+                                [int(x1), int(y1)],
+                                [int(x1 + w_box), int(y1)],
+                                [int(x1 + w_box), int(y1 + h_box)],
+                                [int(x1), int(y1 + h_box)],
+                            ],
+                        }
+                    )
 
                 return full_text, blocks
             except Exception as e:
@@ -284,11 +309,13 @@ class RapidOcrEngine(BaseOcrEngine):
                 w_box = max(1, x2 - x1)
                 h_box = max(1, y2 - y1)
 
-                blocks.append({
-                    "text": text,
-                    "rect": (int(x1), int(y1), int(w_box), int(h_box)),
-                    "polygon": [[int(p[0]), int(p[1])] for p in box],
-                })
+                blocks.append(
+                    {
+                        "text": text,
+                        "rect": (int(x1), int(y1), int(w_box), int(h_box)),
+                        "polygon": [[int(p[0]), int(p[1])] for p in box],
+                    }
+                )
 
             if dir_mode == "vertical":
                 full_text = self._sort_tategaki(result)
@@ -316,12 +343,14 @@ class RapidOcrEngine(BaseOcrEngine):
             center_x = sum(xs) / len(xs)
             center_y = sum(ys) / len(ys)
             width = max(xs) - min(xs)
-            boxes_with_text.append({
-                "text": text,
-                "cx": center_x,
-                "cy": center_y,
-                "w": width,
-            })
+            boxes_with_text.append(
+                {
+                    "text": text,
+                    "cx": center_x,
+                    "cy": center_y,
+                    "w": width,
+                }
+            )
 
         if not boxes_with_text:
             return ""
@@ -367,6 +396,7 @@ class EasyOcrEngine(BaseOcrEngine):
     def is_available(self) -> bool:
         try:
             import easyocr  # noqa: F401
+
             return True
         except ImportError:
             return False
@@ -383,11 +413,13 @@ class EasyOcrEngine(BaseOcrEngine):
         mdir = os.path.join(get_data_dir(), "easyocr_models")
         os.makedirs(mdir, exist_ok=True)
 
-        # EasyOCR принимает ISO 639-1 (например "ja", "en", "ch_sim", "ko").
-        # Раньше тут был no-op conditional `if lang != "en" else ["en"]` —
-        # обе ветки давали [lang], упростил.
-        lang_list = [lang]
-        self._reader = self._easyocr.Reader(lang_list, gpu=target_gpu, model_storage_directory=mdir)
+        # EasyOCR использует "ch_sim" вместо "zh"; остальные 11 языков из
+        # LANGUAGES совпадают с ISO 639-1 кодами.
+        easy_lang = "ch_sim" if lang == "zh" else lang
+        lang_list = [easy_lang]
+        self._reader = self._easyocr.Reader(
+            lang_list, gpu=target_gpu, model_storage_directory=mdir
+        )
         self._active_gpu = target_gpu
         return True
 
@@ -408,11 +440,18 @@ class EasyOcrEngine(BaseOcrEngine):
                 ys = [p[1] for p in box]
                 x1, y1 = min(xs), min(ys)
                 x2, y2 = max(xs), max(ys)
-                blocks.append({
-                    "text": text,
-                    "rect": (int(x1), int(y1), int(max(1, x2 - x1)), int(max(1, y2 - y1))),
-                    "polygon": [[int(p[0]), int(p[1])] for p in box],
-                })
+                blocks.append(
+                    {
+                        "text": text,
+                        "rect": (
+                            int(x1),
+                            int(y1),
+                            int(max(1, x2 - x1)),
+                            int(max(1, y2 - y1)),
+                        ),
+                        "polygon": [[int(p[0]), int(p[1])] for p in box],
+                    }
+                )
             return " ".join(texts).strip(), blocks
         except Exception as e:
             vlog(f"[easyocr] сбой чтения: {e}")

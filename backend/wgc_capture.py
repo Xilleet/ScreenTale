@@ -5,6 +5,7 @@ WGC захватывает composited surface конкретного game-window
 отдельное top-level окно. Не нужен WDA_EXCLUDEFROMCAPTURE (который молча
 падает на Win < 11 24H2).
 """
+
 import sys
 import threading
 
@@ -14,6 +15,7 @@ HAS_WGC = False
 if sys.platform == "win32":
     try:
         from windows_capture import Frame, WindowsCapture
+
         HAS_WGC = True
     except ImportError:
         pass
@@ -29,7 +31,7 @@ class _FrameMailbox:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._frame = None       # numpy.ndarray (height, width, 4) BGRA
+        self._frame = None  # numpy.ndarray (height, width, 4) BGRA
         self._width = 0
         self._height = 0
 
@@ -74,7 +76,8 @@ class WgcWindowCapture:
     def __init__(self, hwnd: int, min_interval_ms: int = 100):
         if not HAS_WGC:
             raise RuntimeError(
-                "windows-capture не установлен. pip install windows-capture")
+                "windows-capture не установлен. pip install windows-capture"
+            )
         if sys.platform != "win32":
             raise RuntimeError("WGC доступен только на Windows")
 
@@ -128,10 +131,12 @@ class WgcWindowCapture:
             return None
         buf, w, h = result  # noqa: RUF059
         # buf: (h, w, 4) BGRA. Конвертируем в RGB.
-        rgb = buf[:, :, :3][:, :, ::-1]   # BGR -> RGB, drop alpha
+        rgb = buf[:, :, :3][:, :, ::-1]  # BGR -> RGB, drop alpha
         return Image.fromarray(rgb, "RGB")
 
-    def crop_region(self, bbox_physical: tuple[int, int, int, int]) -> Image.Image | None:
+    def crop_region(
+        self, bbox_physical: tuple[int, int, int, int]
+    ) -> Image.Image | None:
         """Вырезать регион из последнего кадра.
 
         bbox_physical: (left, top, right, bottom) — window-relative physical
@@ -157,7 +162,7 @@ class WgcWindowCapture:
 
         # buf: (height, width, 4) BGRA. Crop: [top:bottom, left:right, :]
         cropped = buf[top:bottom, left:right, :]
-        rgb = cropped[:, :, :3][:, :, ::-1]   # BGR -> RGB
+        rgb = cropped[:, :, :3][:, :, ::-1]  # BGR -> RGB
         return Image.fromarray(rgb, "RGB")
 
 
@@ -168,27 +173,28 @@ def is_wgc_available() -> bool:
 
 def screen_to_window_physical(
     bbox_screen_logical: tuple[int, int, int, int],
-    window_rect_logical,
+    window_rect_physical,
     dpi_scale: float,
 ) -> tuple[int, int, int, int]:
     """Конвертирует screen-logical bbox в window-relative physical coords.
 
     bbox_screen_logical: (left, top, right, bottom) — абсолютные экранные
         логические координаты (то, что приходит в ocr.read()).
-    window_rect_logical: QRect или объект с .x() .y() — позиция окна на
-        экране в логических координатах.
+    window_rect_physical: QRect или объект с .x() .y() — позиция окна на
+        экране в ФИЗИЧЕСКИХ пикселях (как возвращает get_window_exact_rect
+        через DWMWA_EXTENDED_FRAME_BOUNDS).
     dpi_scale: devicePixelRatio монитора, на котором находится bbox.
 
     Returns (left, top, right, bottom) — relative to window top-left,
     in physical pixels (для crop_region).
     """
     bx_left, bx_top, bx_right, bx_bottom = bbox_screen_logical
-    win_x = window_rect_logical.x()
-    win_y = window_rect_logical.y()
+    win_x = window_rect_physical.x()
+    win_y = window_rect_physical.y()
 
-    rel_left = int((bx_left - win_x) * dpi_scale)
-    rel_top = int((bx_top - win_y) * dpi_scale)
-    rel_right = int((bx_right - win_x) * dpi_scale)
-    rel_bottom = int((bx_bottom - win_y) * dpi_scale)
+    rel_left = int(bx_left * dpi_scale) - win_x
+    rel_top = int(bx_top * dpi_scale) - win_y
+    rel_right = int(bx_right * dpi_scale) - win_x
+    rel_bottom = int(bx_bottom * dpi_scale) - win_y
 
     return (rel_left, rel_top, rel_right, rel_bottom)

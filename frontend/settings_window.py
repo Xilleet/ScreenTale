@@ -10,8 +10,10 @@ from PySide6.QtCore import (
     QParallelAnimationGroup,
     QPoint,
     QPropertyAnimation,
+    QRunnable,
     QSize,
     Qt,
+    QThreadPool,
     QTimer,
     Signal,
     qVersion,
@@ -76,15 +78,32 @@ TRANSLATORS = [
     ("qwen", "LLM"),
 ]
 
+
 def get_translator_hint(ident: str, default: str = "") -> str:
     hints = {
-        "google": t("hint.engine.google", "Онлайн-сервис Google. Требуется интернет, качество хорошее."),
-        "mymemory": t("hint.engine.mymemory", "Онлайн-сервис MyMemory. Есть лимиты запросов, качество среднее."),
-        "opus": t("hint.engine.opus", "Локальная модель Opus-MT (~300 МБ). Только en→ru, работает офлайн."),
-        "nllb": t("hint.engine.nllb", "Локальная модель NLLB-200 (~2.5 ГБ). Работает офлайн, качество выше."),
-        "qwen": t("hint.engine.qwen", "Локальная нейросеть (GGUF). Работает полностью офлайн на вашей видеокарте или процессоре через движок llama.cpp."),
+        "google": t(
+            "hint.engine.google",
+            "Онлайн-сервис Google. Требуется интернет, качество хорошее.",
+        ),
+        "mymemory": t(
+            "hint.engine.mymemory",
+            "Онлайн-сервис MyMemory. Есть лимиты запросов, качество среднее.",
+        ),
+        "opus": t(
+            "hint.engine.opus",
+            "Локальная модель Opus-MT (~300 МБ). Только en→ru, работает офлайн.",
+        ),
+        "nllb": t(
+            "hint.engine.nllb",
+            "Локальная модель NLLB-200 (~2.5 ГБ). Работает офлайн, качество выше.",
+        ),
+        "qwen": t(
+            "hint.engine.qwen",
+            "Локальная нейросеть (GGUF). Работает полностью офлайн на вашей видеокарте или процессоре через движок llama.cpp.",
+        ),
     }
     return hints.get(ident, default)
+
 
 OCR_ENGINES = [
     ("windows", "Windows OCR"),
@@ -92,18 +111,29 @@ OCR_ENGINES = [
     ("rapidocr", "RapidOCR"),
 ]
 
+
 def get_ocr_hint(ident: str, default: str = "") -> str:
     hints = {
-        "windows": t("hint.ocr.windows", "Нативный системный движок Windows 10/11. Молниеносное чтение (~15 мс), 0 МБ VRAM."),
-        "easyocr": t("hint.ocr.easyocr", "Классический движок на PyTorch. Задержка ~500 мс."),
-        "rapidocr": t("hint.ocr.rapidocr", "Легковесный ONNX-движок. Высокая точность на сложных стилизованных шрифтах, иероглифах и манге."),
+        "windows": t(
+            "hint.ocr.windows",
+            "Нативный системный движок Windows 10/11. Молниеносное чтение (~15 мс), 0 МБ VRAM.",
+        ),
+        "easyocr": t(
+            "hint.ocr.easyocr", "Классический движок на PyTorch. Задержка ~500 мс."
+        ),
+        "rapidocr": t(
+            "hint.ocr.rapidocr",
+            "Легковесный ONNX-движок. Высокая точность на сложных стилизованных шрифтах, иероглифах и манге.",
+        ),
     }
     return hints.get(ident, default)
+
 
 OCR_DIRECTIONS = [
     ("horizontal", "→  Горизонтальный"),
     ("vertical", "↓  Вертикальный (Tategaki)"),
 ]
+
 
 # ============================================================
 # Встроенный баннер обновления внизу окна настроек
@@ -137,7 +167,9 @@ class _UpdateBanner(QFrame):
         top_h.setContentsMargins(0, 0, 0, 0)
         self.lbl_title = QLabel("Доступно обновление ScreenTale")
         # Принудительно делаем текст заголовка светлым и читаемым
-        self.lbl_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #f2ede4; background: transparent;")
+        self.lbl_title.setStyleSheet(
+            "font-weight: 600; font-size: 13px; color: #f2ede4; background: transparent;"
+        )
         top_h.addWidget(self.lbl_title, 1)
 
         self.btn_close = QPushButton("✕")
@@ -254,13 +286,31 @@ class _UpdateBanner(QFrame):
         self.hide()
 
 
+class _VramPollTask(QRunnable):
+    """Фоновый опрос VRAM (не блокирует GUI-поток на NVML)."""
+
+    def __init__(self, report_ready):
+        super().__init__()
+        self._report_ready = report_ready
+
+    def run(self):
+        from backend.translators import get_vram_info
+
+        info = get_vram_info()
+        try:
+            self._report_ready(info)
+        except RuntimeError:
+            pass
+
+
 class SettingsWindow(QWidget):
-    download_model_requested = Signal(str)  
-    delete_model_requested = Signal(str)  
+    download_model_requested = Signal(str)
+    delete_model_requested = Signal(str)
     download_gguf_requested = Signal(dict)
     delete_gguf_requested = Signal(str)
     clear_all_cache_requested = Signal()
     install_runtime_requested = Signal(str)
+    _vram_info_ready = Signal(object)
 
     @property
     def HOTKEY_ACTIONS(self):
@@ -268,13 +318,18 @@ class SettingsWindow(QWidget):
             ("single", t("hotkey.single", "Перевести выделенную область")),
             ("auto", t("hotkey.auto", "Авто-перевод: вкл/выкл")),
             ("pause", t("hotkey.pause", "Пауза авто-перевода")),
-            ("toggle_window", t("hotkey.toggle_window", "Показать/скрыть окно перевода")),
+            (
+                "toggle_window",
+                t("hotkey.toggle_window", "Показать/скрыть окно перевода"),
+            ),
             ("stop", t("hotkey.stop", "Остановить текущий перевод")),
             ("clear", t("hotkey.clear", "Очистить историю переводов")),
             ("ghost", t("hotkey.ghost", "Сквозной клик (Ghost mode): вкл/выкл")),
         )
 
-    def __init__(self, settings, hotkeys: HotkeyManager, on_exit=None, hide_on_close=True):
+    def __init__(
+        self, settings, hotkeys: HotkeyManager, on_exit=None, hide_on_close=True
+    ):
         super().__init__()
         self.settings = settings
         self.hotkeys = hotkeys
@@ -282,12 +337,14 @@ class SettingsWindow(QWidget):
         self._hide_on_close = hide_on_close
         self._action_titles = dict(self.HOTKEY_ACTIONS)
         self._gpu_available = True
+        self._vram_polling = False
+        self._vram_info_ready.connect(self._on_vram_info_ready)
 
         self.setWindowTitle("ScreenTale — Настройки")
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint 
-          | Qt.WindowType.Window 
-          | Qt.WindowType.WindowMinimizeButtonHint
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFixedSize(840, 600)
@@ -323,7 +380,9 @@ class SettingsWindow(QWidget):
         self._saved_timer = QTimer(self)
         self._saved_timer.setSingleShot(True)
         self._saved_timer.setInterval(450)
-        self._saved_timer.timeout.connect(lambda: self.toast.show_toast("Настройки сохранены"))
+        self._saved_timer.timeout.connect(
+            lambda: self.toast.show_toast("Настройки сохранены")
+        )
 
         self.settings.changed.connect(self._on_setting_changed)
         self._sync_from_settings()
@@ -331,6 +390,7 @@ class SettingsWindow(QWidget):
         if sys.platform == "win32":
             try:
                 import ctypes
+
                 hwnd = int(self.winId())
 
                 # 1. Скругление углов в Windows 11
@@ -397,9 +457,10 @@ class SettingsWindow(QWidget):
         if os.path.exists(logo_path):
             logo_lbl = QLabel()
             pix = QPixmap(logo_path).scaled(
-                64, 64,
+                64,
+                64,
                 Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation
+                Qt.TransformationMode.SmoothTransformation,
             )
             logo_lbl.setPixmap(pix)
             logo_lbl.setFixedSize(64, 64)
@@ -426,21 +487,22 @@ class SettingsWindow(QWidget):
         # ========================================================
         # Глобальный переключатель режимов (над меню разделов)
         # ========================================================
-        self.mode_seg = SegmentedControl([
-            ("chat", ""),
-            ("inplace", "")
-        ])
+        self.mode_seg = SegmentedControl([("chat", ""), ("inplace", "")])
         self.mode_seg.valueChanged.connect(self._on_overlay_mode_changed)
 
         if "chat" in self.mode_seg._buttons:
             btn = self.mode_seg._buttons["chat"]
-            btn.setToolTip("«Окно-чат» — классическое окно со скроллом и историей переводов.")
+            btn.setToolTip(
+                "«Окно-чат» — классическое окно со скроллом и историей переводов."
+            )
             btn.setIcon(_load_ui_icon("chat_32.png"))
             btn.setIconSize(QSize(24, 24))
 
         if "inplace" in self.mode_seg._buttons:
             btn = self.mode_seg._buttons["inplace"]
-            btn.setToolTip("«In-Place» — нативное замещение текста прямо в игре поверх оригинала (клик ПКМ закрывает перевод).")
+            btn.setToolTip(
+                "«In-Place» — нативное замещение текста прямо в игре поверх оригинала (клик ПКМ закрывает перевод)."
+            )
             btn.setIcon(_load_ui_icon("inplace_32.png"))
             btn.setIconSize(QSize(24, 24))
 
@@ -465,10 +527,17 @@ class SettingsWindow(QWidget):
         # ========================================================
         # Выбор игры для привязки (Discord-Style)
         # ========================================================
-        self.btn_game_profile = GlowingPinButton(t("sidebar.pin_game", "Привязать к игре ▾"))
+        self.btn_game_profile = GlowingPinButton(
+            t("sidebar.pin_game", "Привязать к игре ▾")
+        )
         self.btn_game_profile.setObjectName("Ghost")
         self.btn_game_profile.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_game_profile.setToolTip(t("sidebar.pin_game_tip", "Привязать оверлей к окну игры (авто-скрытие при Alt+Tab)"))
+        self.btn_game_profile.setToolTip(
+            t(
+                "sidebar.pin_game_tip",
+                "Привязать оверлей к окну игры (авто-скрытие при Alt+Tab)",
+            )
+        )
         self.btn_game_profile.clicked.connect(self._show_game_picker_menu)
         v.addWidget(self.btn_game_profile)
         v.addSpacing(4)
@@ -477,7 +546,9 @@ class SettingsWindow(QWidget):
         self.btn_ui_lang = QPushButton("Язык / Language ▾")
         self.btn_ui_lang.setObjectName("Ghost")
         self.btn_ui_lang.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_ui_lang.setToolTip("Сменить язык интерфейса программы / Change UI language")
+        self.btn_ui_lang.setToolTip(
+            "Сменить язык интерфейса программы / Change UI language"
+        )
         self.btn_ui_lang.clicked.connect(self._show_ui_lang_menu)
         v.addWidget(self.btn_ui_lang)
         v.addSpacing(6)
@@ -500,7 +571,10 @@ class SettingsWindow(QWidget):
         """Копирует команду в буфер обмена."""
         cmd = self._get_current_ocr_cmd()
         QApplication.instance().clipboard().setText(cmd)
-        self.toast.show_toast("Команда скопирована! Запустите PowerShell от админа и вставьте (Ctrl+V).", ms=3500)
+        self.toast.show_toast(
+            "Команда скопирована! Запустите PowerShell от админа и вставьте (Ctrl+V).",
+            ms=3500,
+        )
 
     def _on_recheck_ocr_lang(self):
         """Сбрасывает кэш и проверяет установку пакета."""
@@ -518,10 +592,15 @@ class SettingsWindow(QWidget):
         if ok:
             # Ура! Пакет появился
             self.ocr_lang_warn_frame.hide()
-            self.toast.show_toast(f"Пакет {tag} успешно найден! Windows OCR активирован.", ms=3000)
+            self.toast.show_toast(
+                f"Пакет {tag} успешно найден! Windows OCR активирован.", ms=3000
+            )
             self.settings.changed.emit("ocr_engine", "windows")
         else:
-            self.toast.show_toast("Пакет пока не обнаружен. Убедитесь, что процесс в окне консоли завершён.", ms=3500)
+            self.toast.show_toast(
+                "Пакет пока не обнаружен. Убедитесь, что процесс в окне консоли завершён.",
+                ms=3500,
+            )
 
     def _update_ocr_lang_warning(self):
         """Обновляет текст и видимость адаптивной плашки."""
@@ -539,24 +618,34 @@ class SettingsWindow(QWidget):
 
         if not ok:
             lang_name = get_lang_name(src_lang)
-            fallback_note = "Сейчас сканирование временно выполняет встроенный RapidOCR (Азия / Манга).\n" if src_lang in ("ja", "zh") else ""
+            fallback_note = (
+                "Сейчас сканирование временно выполняет встроенный RapidOCR (Азия / Манга).\n"
+                if src_lang in ("ja", "zh")
+                else ""
+            )
 
-            self.lbl_ocr_warn_title.setText(f"⚠️ Пакет Windows OCR не найден: [{lang_name} ({tag})]")
+            self.lbl_ocr_warn_title.setText(
+                f"⚠️ Пакет Windows OCR не найден: [{lang_name} ({tag})]"
+            )
             self.lbl_ocr_warn_text.setText(
                 f"{fallback_note}"
                 f"Для быстрого нативного распознавания (10–15 мс) установите официальный модуль Windows:"
             )
-            
+
             # Обновляем текст в блоке терминала под текущий язык
             cmd = self._get_current_ocr_cmd()
             self.lbl_terminal_code.setText(f"> {cmd}")
-            
+
             self.ocr_lang_warn_frame.show()
         else:
             self.ocr_lang_warn_frame.hide()
 
     def _on_streamer_toggled(self, checked):
         self.settings.set("streamer_mode", bool(checked))
+        self._saved_timer.start()
+
+    def _on_inplace_mouse_toggled(self, checked):
+        self.settings.set("inplace_mouse_actions", bool(checked))
         self._saved_timer.start()
 
     def _get_current_ocr_cmd(self) -> str:
@@ -574,9 +663,9 @@ class SettingsWindow(QWidget):
         # Запускаем PowerShell с открытым окном, чтобы пользователь видел реальный прогресс загрузки Windows
         ps_script = (
             f'Write-Host "ScreenTale: Установка компонента Windows OCR..." -ForegroundColor Yellow; '
-            f'{cmd}; '
+            f"{cmd}; "
             f'Write-Host "\n[OK] Готово! Закройте это окно, вернитесь в ScreenTale и нажмите «Обновить статус»." -ForegroundColor Green; '
-            f'pause'
+            f"pause"
         )
 
         try:
@@ -587,12 +676,17 @@ class SettingsWindow(QWidget):
                 "powershell.exe",
                 f'-NoExit -Command "{ps_script}"',
                 None,
-                1  # SW_SHOWNORMAL (показываем окно терминала)
+                1,  # SW_SHOWNORMAL (показываем окно терминала)
             )
             if ret > 32:
-                self.toast.show_toast("Установщик запущен в отдельном окне. После завершения нажмите «Обновить статус».", ms=4500)
+                self.toast.show_toast(
+                    "Установщик запущен в отдельном окне. После завершения нажмите «Обновить статус».",
+                    ms=4500,
+                )
             else:
-                self.toast.show_toast("Запуск отменён (требуются права администратора).", ms=3000)
+                self.toast.show_toast(
+                    "Запуск отменён (требуются права администратора).", ms=3000
+                )
         except Exception as e:
             self.toast.show_toast(f"Не удалось запустить установщик: {e}", ms=3500)
 
@@ -616,16 +710,23 @@ class SettingsWindow(QWidget):
         return scroll
 
     def _update_vram_monitor(self):
-        from backend.translators import get_vram_info
-        info = get_vram_info()
+        if self._vram_polling:
+            return
+        self._vram_polling = True
+        QThreadPool.globalInstance().start(_VramPollTask(self._vram_info_ready.emit))
+
+    def _on_vram_info_ready(self, info):
+        self._vram_polling = False
         if info is not None:
             used_b, total_b, gpu_name = info
-            used_gb = used_b / (1024 ** 3)
-            total_gb = total_b / (1024 ** 3)
+            used_gb = used_b / (1024**3)
+            total_gb = total_b / (1024**3)
             pct = min(int((used_b / max(total_b, 1)) * 100), 100)
             name_str = f" · {gpu_name}" if gpu_name else ""
             vram_lbl = t("ui.trans.vram_label", "Видеопамять (VRAM):")
-            self.lbl_vram_text.setText(f"{vram_lbl} {used_gb:.1f} / {total_gb:.1f} ГБ ({pct}%){name_str}")
+            self.lbl_vram_text.setText(
+                f"{vram_lbl} {used_gb:.1f} / {total_gb:.1f} ГБ ({pct}%){name_str}"
+            )
             self.vram_bar.set_value(pct)
             self.vram_widget.show()
         else:
@@ -645,8 +746,12 @@ class SettingsWindow(QWidget):
 
     def _populate_lang_combos(self):
         """Заполняет комбобоксы языков названиями на текущем языке интерфейса (EN или RU)."""
-        cur_src = self.combo_src_lang.currentData() or self.settings.get("src_lang", "en")
-        cur_dst = self.combo_dst_lang.currentData() or self.settings.get("dst_lang", "ru")
+        cur_src = self.combo_src_lang.currentData() or self.settings.get(
+            "src_lang", "en"
+        )
+        cur_dst = self.combo_dst_lang.currentData() or self.settings.get(
+            "dst_lang", "ru"
+        )
 
         self.combo_src_lang.blockSignals(True)
         self.combo_dst_lang.blockSignals(True)
@@ -655,7 +760,11 @@ class SettingsWindow(QWidget):
 
         # Определяем текущий язык интерфейса
         ui_lang = self.settings.get("ui_lang", "auto")
-        is_en = (detect_system_ui_lang() == "en") if ui_lang == "auto" else (ui_lang == "en")
+        is_en = (
+            (detect_system_ui_lang() == "en")
+            if ui_lang == "auto"
+            else (ui_lang == "en")
+        )
 
         for code, info in LANGUAGES.items():
             # На английском интерфейсе пишем 'English', 'Japanese', на русском — 'Английский', 'Японский'
@@ -688,7 +797,7 @@ class SettingsWindow(QWidget):
     def _update_lang_lock_state(self):
         """Блокирует или разблокирует выбор языков в зависимости от выбранного движка."""
         engine = self.settings.get("translator", "google")
-        is_opus = (engine == "opus")
+        is_opus = engine == "opus"
 
         if is_opus:
             # Принудительно выставляем EN -> RU
@@ -758,7 +867,13 @@ class SettingsWindow(QWidget):
 
         # Переводим бейдж и описание под конкретную модель из каталога
         m_id = item.get("id", "")
-        key_id = "hymt" if "hy" in m_id else ("qwen" if "qwen" in m_id else ("sakura" if "sakura" in m_id else m_id))
+        key_id = (
+            "hymt"
+            if "hy" in m_id
+            else (
+                "qwen" if "qwen" in m_id else ("sakura" if "sakura" in m_id else m_id)
+            )
+        )
         badge_text = t(f"model.{key_id}.badge", item.get("badge", ""))
         desc_text = t(f"model.{key_id}.desc", item.get("desc", ""))
 
@@ -784,12 +899,16 @@ class SettingsWindow(QWidget):
         btn_dl = QPushButton(t("btn.download", "⬇ Скачать"))
         btn_dl.setObjectName("Ghost")
         btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_dl.clicked.connect(lambda _=False, it=item: self.download_gguf_requested.emit(it))
+        btn_dl.clicked.connect(
+            lambda _=False, it=item: self.download_gguf_requested.emit(it)
+        )
 
         btn_del = QPushButton(t("btn.delete", "Удалить"))
         btn_del.setObjectName("Danger")
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_del.clicked.connect(lambda _=False, fn=item["filename"]: self._confirm_delete_gguf(fn))
+        btn_del.clicked.connect(
+            lambda _=False, fn=item["filename"]: self._confirm_delete_gguf(fn)
+        )
 
         h.addWidget(btn_dl)
         h.addWidget(btn_del)
@@ -800,6 +919,7 @@ class SettingsWindow(QWidget):
 
     def _open_models_folder(self):
         from backend.llama_server import get_models_dir
+
         os.startfile(get_models_dir())
 
     def _confirm_delete_gguf(self, filename: str):
@@ -828,13 +948,17 @@ class SettingsWindow(QWidget):
         # ========================================================
         card, cv = self._card(t("ui.general.theme_title", "Внешний вид"))
 
-        self.theme_seg = SegmentedControl([
-            ("dark", t("theme.amber", "Янтарная")),
-            ("dark_classic", t("theme.dark", "Тёмная")),
-            ("light", t("theme.light", "Светлая"))
-        ])
+        self.theme_seg = SegmentedControl(
+            [
+                ("dark", t("theme.amber", "Янтарная")),
+                ("dark_classic", t("theme.dark", "Тёмная")),
+                ("light", t("theme.light", "Светлая")),
+            ]
+        )
         self.theme_seg.setMinimumWidth(260)
-        cv.addWidget(self._option_row(t("ui.general.theme", "Тема оформления"), self.theme_seg))
+        cv.addWidget(
+            self._option_row(t("ui.general.theme", "Тема оформления"), self.theme_seg)
+        )
         self.theme_seg.valueChanged.connect(self._on_theme_changed)
         frow = QWidget()
         frow.setObjectName("Row")
@@ -849,7 +973,9 @@ class SettingsWindow(QWidget):
         self.font_val = QLabel("14")
         self.font_val.setObjectName("Hint")
         self.font_val.setFixedWidth(26)
-        self.font_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.font_val.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         fh.addWidget(self.font_slider)
         fh.addWidget(self.font_val)
         cv.addWidget(frow)
@@ -860,7 +986,8 @@ class SettingsWindow(QWidget):
         pv.setContentsMargins(14, 10, 14, 10)
         self.preview_label = QLabel(
             "The quick brown fox jumps over the lazy dog.\n"
-            "Быстрый перевод текста с экрана — 0123.")
+            "Быстрый перевод текста с экрана — 0123."
+        )
         self.preview_label.setWordWrap(True)
         pv.addWidget(self.preview_label)
         cv.addWidget(self.preview_frame)
@@ -879,7 +1006,9 @@ class SettingsWindow(QWidget):
         self.frame_opacity_val = QLabel("78 %")
         self.frame_opacity_val.setObjectName("Hint")
         self.frame_opacity_val.setFixedWidth(38)
-        self.frame_opacity_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.frame_opacity_val.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         fh.addWidget(self.frame_opacity_slider)
         fh.addWidget(self.frame_opacity_val)
         cv.addWidget(frow)
@@ -898,7 +1027,9 @@ class SettingsWindow(QWidget):
         self.text_opacity_val = QLabel("100 %")
         self.text_opacity_val.setObjectName("Hint")
         self.text_opacity_val.setFixedWidth(38)
-        self.text_opacity_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.text_opacity_val.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         th.addWidget(self.text_opacity_slider)
         th.addWidget(self.text_opacity_val)
         cv.addWidget(trow)
@@ -907,30 +1038,64 @@ class SettingsWindow(QWidget):
         # Ползунок frame_opacity выше при этом задаёт НИЖНЮЮ границу: адаптация
         # только поднимает прозрачность от неё к потолку на светлом фоне.
         self.adaptive_opacity_toggle = ToggleSwitch()
-        cv.addWidget(self._option_row(
-            t("ui.general.adaptive_opacity", "Адаптивная прозрачность фона"),
-            self.adaptive_opacity_toggle,
-            t("ui.general.adaptive_opacity_hint",
-              "Подложка темнеет на светлом фоне и прозрачнеет на тёмном — "
-              "текст всегда читаем. Ползунок выше задаёт нижнюю границу."),
-        ))
+        cv.addWidget(
+            self._option_row(
+                t("ui.general.adaptive_opacity", "Адаптивная прозрачность фона"),
+                self.adaptive_opacity_toggle,
+                t(
+                    "ui.general.adaptive_opacity_hint",
+                    "Подложка темнеет на светлом фоне и прозрачнеет на тёмном — "
+                    "текст всегда читаем. Ползунок выше задаёт нижнюю границу.",
+                ),
+            )
+        )
 
         v.addWidget(card)
 
         card2, c2 = self._card(t("ui.general.behavior_title", "Поведение"))
         self.autocopy_toggle = ToggleSwitch()
-        c2.addWidget(self._option_row(
-            t("ui.general.autocopy", "Копировать перевод в буфер обмена"),
-            self.autocopy_toggle,
-            t("ui.general.autocopy_hint", "Результат перевода всегда доступен по Ctrl+V.")
-        ))
+        c2.addWidget(
+            self._option_row(
+                t("ui.general.autocopy", "Копировать перевод в буфер обмена"),
+                self.autocopy_toggle,
+                t(
+                    "ui.general.autocopy_hint",
+                    "Результат перевода всегда доступен по Ctrl+V.",
+                ),
+            )
+        )
         self.streamer_toggle = ToggleSwitch()
-        c2.addWidget(self._option_row(
-            t("ui.general.streamer_mode", "Режим стримера (скрывать перевод от OBS и скриншотов)"),
-            self.streamer_toggle,
-            t("ui.general.streamer_hint", "Если включено — перевод виден только вам, но не попадает на стримы и скриншоты.")
-        ))
+        c2.addWidget(
+            self._option_row(
+                t(
+                    "ui.general.streamer_mode",
+                    "Режим стримера (скрывать перевод от OBS и скриншотов)",
+                ),
+                self.streamer_toggle,
+                t(
+                    "ui.general.streamer_hint",
+                    "Если включено — перевод виден только вам, но не попадает на стримы и скриншоты.",
+                ),
+            )
+        )
         self.streamer_toggle.toggled.connect(self._on_streamer_toggled)
+
+        self.inplace_mouse_toggle = ToggleSwitch()
+        c2.addWidget(
+            self._option_row(
+                t(
+                    "ui.general.inplace_mouse",
+                    "Управление мышью в In-Place (СКМ / ПКМ)",
+                ),
+                self.inplace_mouse_toggle,
+                t(
+                    "ui.general.inplace_mouse_hint",
+                    "Пока плашки перевода видны на экране: СКМ — точечный перевод под курсором, "
+                    "ПКМ — скрыть плашки. Использует глобальный опрос мыши Windows.",
+                ),
+            )
+        )
+        self.inplace_mouse_toggle.toggled.connect(self._on_inplace_mouse_toggled)
         v.addWidget(card2)
         v.addStretch(1)
 
@@ -943,7 +1108,9 @@ class SettingsWindow(QWidget):
 
     def _on_theme_changed(self, ident):
         apply_theme(QApplication.instance(), ident)
-        self._update_preview_font(self.font_slider.value())  # перечитать цвет текста превью
+        self._update_preview_font(
+            self.font_slider.value()
+        )  # перечитать цвет текста превью
         self.settings.set("theme", ident)
         self._saved_timer.start()
 
@@ -965,7 +1132,8 @@ class SettingsWindow(QWidget):
 
     def _update_preview_font(self, size):
         self.preview_label.setStyleSheet(
-            f"font-size: {int(size)}px; color: {PALETTE['text']};")
+            f"font-size: {int(size)}px; color: {PALETTE['text']};"
+        )
 
     def _on_frame_opacity_slider(self, value):
         self.frame_opacity_val.setText(f"{value} %")
@@ -987,15 +1155,15 @@ class SettingsWindow(QWidget):
 
     def _on_verbose_toggled(self, checked):
         self.settings.set("verbose_log", bool(checked))
-        set_verbose(bool(checked))   # сразу применить к глобальному флагу logging_setup
+        set_verbose(bool(checked))  # сразу применить к глобальному флагу logging_setup
         if checked:
             self.toast.show_toast(
-                "Подробный лог включён — не забудь выключить после отладки",
-                ms=4000)
+                "Подробный лог включён — не забудь выключить после отладки", ms=4000
+            )
         else:
             self._saved_timer.start()
 
-# ---------------- страница: Перевод ----------------
+    # ---------------- страница: Перевод ----------------
 
     def _page_translation(self):
         page, v = self._page()
@@ -1006,7 +1174,9 @@ class SettingsWindow(QWidget):
         card_lang, c_lang = self._card(t("ui.trans.pair_title", "Языковая пара"))
 
         # Подсказка о блокировке для Opus-MT
-        self.lbl_lang_lock_hint = QLabel("🔒 Opus-MT поддерживает только перевод с английского на русский (EN ➔ RU)")
+        self.lbl_lang_lock_hint = QLabel(
+            "🔒 Opus-MT поддерживает только перевод с английского на русский (EN ➔ RU)"
+        )
         self.lbl_lang_lock_hint.setObjectName("Hint")
         self.lbl_lang_lock_hint.setStyleSheet("color: #e08e45; font-size: 11px;")
         self.lbl_lang_lock_hint.setWordWrap(True)
@@ -1035,7 +1205,9 @@ class SettingsWindow(QWidget):
         self.combo_src_lang.setView(src_view)
         if self.combo_src_lang.view().window():
             self.combo_src_lang.view().window().setWindowFlags(
-                Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+                Qt.WindowType.Popup
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.NoDropShadowWindowHint
             )
         self.combo_src_lang.wheelEvent = lambda event: event.ignore()
         v_src.addWidget(lbl_src)
@@ -1065,7 +1237,9 @@ class SettingsWindow(QWidget):
         self.combo_dst_lang.setView(dst_view)
         if self.combo_dst_lang.view().window():
             self.combo_dst_lang.view().window().setWindowFlags(
-                Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+                Qt.WindowType.Popup
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.NoDropShadowWindowHint
             )
         self.combo_dst_lang.wheelEvent = lambda event: event.ignore()
         v_dst.addWidget(lbl_dst)
@@ -1133,14 +1307,18 @@ class SettingsWindow(QWidget):
 
         # 1. Заголовок
         self.lbl_ocr_warn_title = QLabel("⚠️ Пакет Windows OCR не установлен")
-        self.lbl_ocr_warn_title.setStyleSheet("font-weight: 600; color: #e08e45; font-size: 13px;")
+        self.lbl_ocr_warn_title.setStyleSheet(
+            "font-weight: 600; color: #e08e45; font-size: 13px;"
+        )
         warn_v.addWidget(self.lbl_ocr_warn_title)
 
         # 2. Пояснение без упоминания раскладок
         self.lbl_ocr_warn_text = QLabel()
         self.lbl_ocr_warn_text.setObjectName("Hint")
         self.lbl_ocr_warn_text.setWordWrap(True)
-        self.lbl_ocr_warn_text.setStyleSheet("color: #d6cfc7; font-size: 12px; line-height: 1.4;")
+        self.lbl_ocr_warn_text.setStyleSheet(
+            "color: #d6cfc7; font-size: 12px; line-height: 1.4;"
+        )
         warn_v.addWidget(self.lbl_ocr_warn_text)
 
         # 3. Визуальный блок терминала (Bash / PowerShell)
@@ -1148,16 +1326,20 @@ class SettingsWindow(QWidget):
         term_frame.setObjectName("TerminalBox")
         term_lay = QHBoxLayout(term_frame)
         term_lay.setContentsMargins(10, 7, 10, 7)
-        
+
         self.lbl_terminal_code = QLabel()
         self.lbl_terminal_code.setObjectName("TerminalText")
-        self.lbl_terminal_code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_terminal_code.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
         term_lay.addWidget(self.lbl_terminal_code, 1)
 
         warn_v.addWidget(term_frame)
 
         # 4. Пояснение под кодом
-        lbl_hint_after = QLabel("💡 Команда устанавливает ТОЛЬКО модуль OCR (без добавления лишней раскладки клавиатуры).")
+        lbl_hint_after = QLabel(
+            "💡 Команда устанавливает ТОЛЬКО модуль OCR (без добавления лишней раскладки клавиатуры)."
+        )
         lbl_hint_after.setObjectName("Hint")
         lbl_hint_after.setStyleSheet("color: #9c9388; font-size: 11px;")
         warn_v.addWidget(lbl_hint_after)
@@ -1246,7 +1428,9 @@ class SettingsWindow(QWidget):
         mch.setSpacing(10)
 
         self.model_pill = StatusPill()
-        self.model_pill.set_state("off", t("ui.trans.model_not_loaded", "Локальная модель не загружена"))
+        self.model_pill.set_state(
+            "off", t("ui.trans.model_not_loaded", "Локальная модель не загружена")
+        )
         mch.addWidget(self.model_pill, 1)
 
         self.btn_download_model = QPushButton("⬇ Скачать модель")
@@ -1317,7 +1501,9 @@ class SettingsWindow(QWidget):
         self.gguf_combo.wheelEvent = lambda event: event.ignore()
         self.gguf_combo.currentIndexChanged.connect(self._on_gguf_combo_changed)
 
-        self.btn_open_models_dir = QPushButton(t("ui.trans.models_folder", "📂 Папка models"))
+        self.btn_open_models_dir = QPushButton(
+            t("ui.trans.models_folder", "📂 Папка models")
+        )
         self.btn_open_models_dir.setObjectName("Ghost")
         self.btn_open_models_dir.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_models_dir.clicked.connect(self._open_models_folder)
@@ -1334,12 +1520,17 @@ class SettingsWindow(QWidget):
         cat_v.setContentsMargins(12, 10, 12, 12)
         cat_v.setSpacing(8)
 
-        lbl_cat_title = QLabel(t("ui.trans.catalog_title", "Каталог проверенных моделей GGUF"))
-        lbl_cat_title.setStyleSheet("font-weight: 600; color: #e08e45; font-size: 12px;")
+        lbl_cat_title = QLabel(
+            t("ui.trans.catalog_title", "Каталог проверенных моделей GGUF")
+        )
+        lbl_cat_title.setStyleSheet(
+            "font-weight: 600; color: #e08e45; font-size: 12px;"
+        )
         cat_v.addWidget(lbl_cat_title)
 
         self.catalog_rows = {}
         from backend.llama_server import GGUF_CATALOG
+
         for item in GGUF_CATALOG:
             crow = self._build_catalog_item_row(item)
             cat_v.addWidget(crow)
@@ -1356,11 +1547,13 @@ class SettingsWindow(QWidget):
 
         self.lbl_cache_total = QLabel("Локальные модели на диске: 0 МБ")
         self.lbl_cache_total.setObjectName("Hint")
-        self.lbl_cache_total.setToolTip(t(
-            "ui.trans.cache_tooltip",
-            "В Windows кэш может дублировать файлы и накапливать старые ревизии весов.\n"
-            "Кнопка «Очистить весь кэш» позволяет легко сбросить все накопленные дубликаты."
-        ))
+        self.lbl_cache_total.setToolTip(
+            t(
+                "ui.trans.cache_tooltip",
+                "В Windows кэш может дублировать файлы и накапливать старые ревизии весов.\n"
+                "Кнопка «Очистить весь кэш» позволяет легко сбросить все накопленные дубликаты.",
+            )
+        )
         ch.addWidget(self.lbl_cache_total, 1)
 
         self.btn_clear_all = QPushButton(t("ui.trans.clear_cache", "Очистить весь кэш"))
@@ -1377,7 +1570,9 @@ class SettingsWindow(QWidget):
         # ========================================================
         # Карточка 2: Распознавание текста (OCR)
         # ========================================================
-        card_ocr, c_ocr = self._card(t("ui.trans.ocr_title", "Распознавание текста (OCR)"))
+        card_ocr, c_ocr = self._card(
+            t("ui.trans.ocr_title", "Распознавание текста (OCR)")
+        )
         self.ocr_seg = SegmentedControl(OCR_ENGINES)
         c_ocr.addWidget(self.ocr_seg)
 
@@ -1391,7 +1586,7 @@ class SettingsWindow(QWidget):
         self.dir_row = self._option_row(
             t("ui.trans.ocr_direction", "Направление текста"),
             self.dir_seg,
-            "Режим Tategaki (сверху-вниз, справа-налево) для японских новелл и манги."
+            "Режим Tategaki (сверху-вниз, справа-налево) для японских новелл и манги.",
         )
         c_ocr.addWidget(self.dir_row)
 
@@ -1407,11 +1602,17 @@ class SettingsWindow(QWidget):
         # ========================================================
         card2, c2 = self._card(t("ui.trans.perf_title", "Производительность"))
         self.gpu_toggle = ToggleSwitch()
-        c2.addWidget(self._option_row(
-            t("ui.trans.gpu", "Ускорение на GPU (NVIDIA CUDA)"),
-            self.gpu_toggle,
-            t("ui.trans.gpu_hint", "Переключение перезапускает OCR-движок. Требуется CUDA.")))
-        
+        c2.addWidget(
+            self._option_row(
+                t("ui.trans.gpu", "Ускорение на GPU (NVIDIA CUDA)"),
+                self.gpu_toggle,
+                t(
+                    "ui.trans.gpu_hint",
+                    "Переключение перезапускает OCR-движок. Требуется CUDA.",
+                ),
+            )
+        )
+
         self.gpu_pill = StatusPill()
         c2.addWidget(self.gpu_pill)
 
@@ -1450,13 +1651,17 @@ class SettingsWindow(QWidget):
 
             # Обновляем статус рантайма через i18n
             active_lbl = t("ui.trans.runtime_active", "Движок llama.cpp:")
-            missing_lbl = t("ui.trans.runtime_missing", "Движок llama.cpp: не установлен")
+            missing_lbl = t(
+                "ui.trans.runtime_missing", "Движок llama.cpp: не установлен"
+            )
             change_lbl = t("ui.trans.runtime_change", "Сменить движок")
             install_lbl = t("ui.trans.runtime_install", "Установить движок")
 
             installed_backend = get_installed_backend()
             if installed_backend and installed_backend in BACKENDS_CONFIG:
-                b_name = BACKENDS_CONFIG[installed_backend]["title"].split("(")[0].strip()
+                b_name = (
+                    BACKENDS_CONFIG[installed_backend]["title"].split("(")[0].strip()
+                )
                 self.runtime_pill.set_state("ok", f"{active_lbl} {b_name}")
                 self.btn_install_runtime.setText(change_lbl)
             else:
@@ -1467,7 +1672,9 @@ class SettingsWindow(QWidget):
             installed_names = [m["filename"] for m in installed]
 
             # 1. Обновляем элементы комбобокса ТОЛЬКО если список файлов на диске реально изменился:
-            current_items = [self.gguf_combo.itemText(i) for i in range(self.gguf_combo.count())]
+            current_items = [
+                self.gguf_combo.itemText(i) for i in range(self.gguf_combo.count())
+            ]
             if current_items != installed_names:
                 self.gguf_combo.blockSignals(True)
                 self.gguf_combo.clear()
@@ -1496,16 +1703,18 @@ class SettingsWindow(QWidget):
                 fn = item["filename"]
                 row = self.catalog_rows.get(fn)
                 if row:
-                    is_inst = any(fn.lower() == name.lower() for name in installed_names)
+                    is_inst = any(
+                        fn.lower() == name.lower() for name in installed_names
+                    )
                     row._btn_dl.setVisible(not is_inst)
                     row._btn_del.setVisible(is_inst)
 
             return
 
         # Стандартный режим Opus / NLLB
-        self.runtime_ctrl_row.hide() 
-        self.runtime_bar.hide()      
-        self.runtime_hint.hide()     
+        self.runtime_ctrl_row.hide()
+        self.runtime_bar.hide()
+        self.runtime_hint.hide()
         self.gguf_select_row.hide()
         self.catalog_frame.hide()
 
@@ -1543,6 +1752,7 @@ class SettingsWindow(QWidget):
 
     def _on_delete_model_clicked(self):
         from backend.translators import ENGINE_LABELS, format_size, is_model_cached
+
         engine = self.settings.get("translator", "opus")
         _, size = is_model_cached(engine)
         title = ENGINE_LABELS.get(engine, engine)
@@ -1559,6 +1769,7 @@ class SettingsWindow(QWidget):
 
     def _on_clear_all_cache_clicked(self):
         from backend.translators import format_size, get_total_cache_size
+
         total = get_total_cache_size()
         ans = QMessageBox.question(
             self,
@@ -1602,11 +1813,13 @@ class SettingsWindow(QWidget):
 
     def _on_gpu_toggled(self, checked):
         self.settings.set("gpu", bool(checked))
-        gpu_txt = t("ui.trans.gpu_active", "GPU: ускорение активно") if checked else t("ui.trans.gpu_cpu_mode", "CPU: стандартный режим")
+        gpu_txt = (
+            t("ui.trans.gpu_active", "GPU: ускорение активно")
+            if checked
+            else t("ui.trans.gpu_cpu_mode", "CPU: стандартный режим")
+        )
         self.gpu_pill.set_state("ok" if checked else "off", gpu_txt)
         self._saved_timer.start()
-        if self.settings.get("ocr_engine") == "easyocr":
-            self.ocr.request_gpu(bool(checked))
 
     def gpu_apply_finished(self, success: bool, is_gpu: bool, message: str = ""):
         """Шов для бэкенда: OCR-воркер закончил переключение."""
@@ -1616,16 +1829,23 @@ class SettingsWindow(QWidget):
         self.gpu_toggle.setChecked(bool(is_gpu))
         self.gpu_toggle.blockSignals(False)
         if success and is_gpu:
-            self.gpu_pill.set_state("ok", t("ui.trans.gpu_active", "GPU: ускорение активно"))
+            self.gpu_pill.set_state(
+                "ok", t("ui.trans.gpu_active", "GPU: ускорение активно")
+            )
         elif success:
-            self.gpu_pill.set_state("off", t("ui.trans.gpu_cpu_mode", "CPU: стандартный режим"))
+            self.gpu_pill.set_state(
+                "off", t("ui.trans.gpu_cpu_mode", "CPU: стандартный режим")
+            )
         else:
             err_pfx = t("ui.trans.error_prefix", "Ошибка:")
             self.gpu_pill.set_state("error", f"{err_pfx} {message}")
-            
+
         # ---------------- статус локальной модели (швы для контроллера) ----------------
+
     def model_load_started(self):
-        self.model_pill.set_state("busy", t("ui.trans.model_loading", "Загрузка локальной модели…"))
+        self.model_pill.set_state(
+            "busy", t("ui.trans.model_loading", "Загрузка локальной модели…")
+        )
         self.model_hint.show()
         self.model_hint.setText(t("ui.trans.preparing", "Подготовка…"))
         self.model_bar.show()
@@ -1645,7 +1865,9 @@ class SettingsWindow(QWidget):
         """Умное меню выбора бэкенда с проверкой железа и отметкой активного."""
         menu = QMenu(self)
         best = detect_best_backend()
-        best_title = BACKENDS_CONFIG.get(best, {}).get("title", best).split("(")[0].strip()
+        best_title = (
+            BACKENDS_CONFIG.get(best, {}).get("title", best).split("(")[0].strip()
+        )
         current_backend = get_installed_backend()
 
         # 1. Автоопределение
@@ -1657,7 +1879,7 @@ class SettingsWindow(QWidget):
         for b_id, cfg in BACKENDS_CONFIG.items():
             supported, reason = is_backend_supported(b_id)
             title = cfg["title"]
-            is_active = (b_id == current_backend)
+            is_active = b_id == current_backend
 
             # Формируем читаемую подпись
             if is_active:
@@ -1674,7 +1896,9 @@ class SettingsWindow(QWidget):
                 act.setEnabled(False)
                 act.setToolTip(f"Невозможно запустить: {reason}")
             else:
-                act.triggered.connect(lambda _=False, b=b_id: self.install_runtime_requested.emit(b))
+                act.triggered.connect(
+                    lambda _=False, b=b_id: self.install_runtime_requested.emit(b)
+                )
 
         self.btn_install_runtime.setEnabled(True)
 
@@ -1687,7 +1911,9 @@ class SettingsWindow(QWidget):
         menu.exec(QPoint(x, y))
 
     def runtime_load_started(self):
-        self.runtime_pill.set_state("busy", t("ui.trans.runtime_installing", "Установка движка…"))
+        self.runtime_pill.set_state(
+            "busy", t("ui.trans.runtime_installing", "Установка движка…")
+        )
         self.btn_install_runtime.setEnabled(False)
         self.runtime_hint.show()
         self.runtime_hint.setText(t("ui.trans.preparing", "Подготовка…"))
@@ -1716,7 +1942,9 @@ class SettingsWindow(QWidget):
         self.runtime_hint.setText(f"{err_pfx} {error}")
         self.runtime_hint.show()
         self.btn_install_runtime.setEnabled(True)
-        self.runtime_pill.set_state("error", t("ui.trans.runtime_failed", "Сбой установки"))
+        self.runtime_pill.set_state(
+            "error", t("ui.trans.runtime_failed", "Сбой установки")
+        )
 
     def model_loaded(self, engine_id):
         pfx = t("ui.trans.model_ready_prefix", "Модель готова:")
@@ -1737,15 +1965,22 @@ class SettingsWindow(QWidget):
         self.gpu_toggle.setChecked(False)
         self.gpu_toggle.setEnabled(False)
         self.gpu_toggle.blockSignals(False)
-        self.gpu_toggle.setToolTip(t("ui.trans.gpu_cuda_missing", "CUDA не обнаружена — доступен только CPU"))
+        self.gpu_toggle.setToolTip(
+            t("ui.trans.gpu_cuda_missing", "CUDA не обнаружена — доступен только CPU")
+        )
 
     # ---------------- страница: Горячие клавиши ----------------
     def _page_hotkeys(self):
         page, v = self._page()
         card, cv = self._card(t("ui.hotkeys.title", "Горячие клавиши"))
 
-        hint = QLabel(t("ui.hotkeys.hint", "Кликните по кнопке и нажмите новое сочетание. Esc — отмена. "
-                      "Нужен Ctrl или Alt (либо F-клавиша)."))
+        hint = QLabel(
+            t(
+                "ui.hotkeys.hint",
+                "Кликните по кнопке и нажмите новое сочетание. Esc — отмена. "
+                "Нужен Ctrl или Alt (либо F-клавиша).",
+            )
+        )
         hint.setObjectName("Hint")
         hint.setWordWrap(True)
         cv.addWidget(hint)
@@ -1754,7 +1989,8 @@ class SettingsWindow(QWidget):
         for action, title in self.HOTKEY_ACTIONS:
             rec = HotkeyRecorder()
             rec.sequenceCaptured.connect(
-                lambda label, mods, vk, a=action: self._apply_hotkey(a, label, mods, vk))
+                lambda label, mods, vk, a=action: self._apply_hotkey(a, label, mods, vk)
+            )
             self.recorders[action] = rec
             cv.addWidget(self._option_row(title, rec))
 
@@ -1779,12 +2015,18 @@ class SettingsWindow(QWidget):
         old = dict(self.settings.get("hotkeys")[action])
 
         conflict = next(
-            (a for a, hk in self.settings.get("hotkeys").items()
-             if a != action and hk["mods"] == mods and hk["vk"] == vk),
-            None)
+            (
+                a
+                for a, hk in self.settings.get("hotkeys").items()
+                if a != action and hk["mods"] == mods and hk["vk"] == vk
+            ),
+            None,
+        )
         if conflict:
             rec.set_display(old["label"])
-            rec.show_error(f"Уже занято: «{self._action_titles.get(conflict, conflict)}»")
+            rec.show_error(
+                f"Уже занято: «{self._action_titles.get(conflict, conflict)}»"
+            )
             return
 
         self.hotkeys.unregister(action)
@@ -1798,10 +2040,12 @@ class SettingsWindow(QWidget):
 
     def _reset_hotkeys(self):
         self.hotkeys.shutdown()
-        self.settings.reset_defaults(["hotkeys"])   # changed -> обновит рекордеры
+        self.settings.reset_defaults(["hotkeys"])  # changed -> обновит рекордеры
         report = self.hotkeys.apply_all(self.settings.get("hotkeys"))
         if not all(report.values()):
-            self.toast.show_toast("Часть стандартных сочетаний занята другими программами")
+            self.toast.show_toast(
+                "Часть стандартных сочетаний занята другими программами"
+            )
         else:
             self._saved_timer.start()
 
@@ -1814,6 +2058,7 @@ class SettingsWindow(QWidget):
         card_cpu, c_cpu = self._card(t("ui.adv.cpu_title", "Процессор и нейросети"))
 
         import os
+
         total_cores = os.cpu_count() or 4
         # os.cpu_count() может вернуть None в песочницах/контейнерах;
         # используем уже защищённый total_cores, иначе None // 2 роняет TypeError.
@@ -1835,7 +2080,9 @@ class SettingsWindow(QWidget):
         self.threads_val = QLabel("Авто")
         self.threads_val.setObjectName("Hint")
         self.threads_val.setFixedWidth(75)
-        self.threads_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.threads_val.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
 
         s_row.addWidget(self.threads_slider, 1)
         s_row.addWidget(self.threads_val)
@@ -1843,9 +2090,11 @@ class SettingsWindow(QWidget):
 
         # 3. Развернутое описание под слайдером на всю ширину
         thl = QLabel(
-            t("ui.adv.threads_hint", 
-              "Выделенные ядра для нейросети. 'Авто' оставляет половину ядер процессора для системы и игр (левое положение).\n"
-              "⚠️ Внимание: изменение значения перезапускает локальный сервер нейросети (занимает 1–3 сек).")
+            t(
+                "ui.adv.threads_hint",
+                "Выделенные ядра для нейросети. 'Авто' оставляет половину ядер процессора для системы и игр (левое положение).\n"
+                "⚠️ Внимание: изменение значения перезапускает локальный сервер нейросети (занимает 1–3 сек).",
+            )
         )
         thl.setObjectName("Hint")
         thl.setWordWrap(True)
@@ -1873,14 +2122,21 @@ class SettingsWindow(QWidget):
         self.auto_delay_val = QLabel("800 мс")
         self.auto_delay_val.setObjectName("Hint")
         self.auto_delay_val.setFixedWidth(75)
-        self.auto_delay_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.auto_delay_val.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
 
         d_row.addWidget(self.auto_delay_slider, 1)
         d_row.addWidget(self.auto_delay_val)
         c_auto.addLayout(d_row)
 
         # 3. Описание снизу
-        dhl = QLabel(t("ui.adv.delay_hint", "Пауза для стабилизации текста перед отправкой для перевода (200–2000 мс)."))
+        dhl = QLabel(
+            t(
+                "ui.adv.delay_hint",
+                "Пауза для стабилизации текста перед отправкой для перевода (200–2000 мс).",
+            )
+        )
         dhl.setObjectName("Hint")
         dhl.setWordWrap(True)
         c_auto.addWidget(dhl)
@@ -1891,18 +2147,26 @@ class SettingsWindow(QWidget):
         # ========================================================
         card_diag, c_diag = self._card(t("ui.adv.diag_title", "Диагностика"))
         self.verbose_toggle = ToggleSwitch()
-        c_diag.addWidget(self._option_row(
-            t("ui.adv.verbose", "Подробный лог (для отладки)"),
-            self.verbose_toggle,
-            t("ui.adv.verbose_hint", "В app.log пишется полный текст OCR и переводов без обрезки."
-            "Включайте только при поиске ошибок.")))
+        c_diag.addWidget(
+            self._option_row(
+                t("ui.adv.verbose", "Подробный лог (для отладки)"),
+                self.verbose_toggle,
+                t(
+                    "ui.adv.verbose_hint",
+                    "В app.log пишется полный текст OCR и переводов без обрезки."
+                    "Включайте только при поиске ошибок.",
+                ),
+            )
+        )
         v.addWidget(card_diag)
 
         # Подключаем сигналы
         # Создаем таймер отложенного применения (debounce) для потоков CPU
         self._threads_timer = QTimer(self)
         self._threads_timer.setSingleShot(True)
-        self._threads_timer.setInterval(1000)  # Ждем 1 сек после остановки слайдера для кол-ва ядер CPU
+        self._threads_timer.setInterval(
+            1000
+        )  # Ждем 1 сек после остановки слайдера для кол-ва ядер CPU
         self._threads_timer.timeout.connect(self._apply_threads_setting)
 
         # Текст на слайдере меняем на лету, а сервер перезапускаем ТОЛЬКО при отпускании мыши
@@ -1946,7 +2210,9 @@ class SettingsWindow(QWidget):
         card, cv = self._card(t("ui.about.title", "О программе"))
 
         cv.addWidget(QLabel(f"ScreenTale {APP_VERSION}"))
-        cv.addWidget(QLabel(f"Python {os.sys.version.split()[0]} · PySide6 · Qt {qVersion()}"))
+        cv.addWidget(
+            QLabel(f"Python {os.sys.version.split()[0]} · PySide6 · Qt {qVersion()}")
+        )
 
         btns = QWidget()
         btns.setObjectName("Row")
@@ -1955,7 +2221,9 @@ class SettingsWindow(QWidget):
         b_folder = QPushButton(t("ui.about.open_folder", "Открыть папку приложения"))
         b_folder.setObjectName("Ghost")
         b_folder.clicked.connect(lambda: os.startfile(get_app_dir()))
-        b_sysinfo = QPushButton(t("ui.about.copy_sysinfo", "Скопировать данные о системе"))
+        b_sysinfo = QPushButton(
+            t("ui.about.copy_sysinfo", "Скопировать данные о системе")
+        )
         b_sysinfo.setObjectName("Ghost")
         b_sysinfo.clicked.connect(self._copy_sysinfo)
         bh.addWidget(b_folder)
@@ -1964,10 +2232,15 @@ class SettingsWindow(QWidget):
         cv.addWidget(btns)
 
         # 🥚 Пасхалка: карточка благодарности тестировщику
-        card_thanks, cv_thanks = self._card(t("ui.about.thanks_title", "Особая благодарность"))
+        card_thanks, cv_thanks = self._card(
+            t("ui.about.thanks_title", "Особая благодарность")
+        )
         thanks = QLabel(
-            t("ui.about.thanks_text", "Главному тестировщику — за выдержку, мужество и страдания в версии 0.4."
-        ))
+            t(
+                "ui.about.thanks_text",
+                "Главному тестировщику — за выдержку, мужество и страдания в версии 0.4.",
+            )
+        )
         thanks.setObjectName("Hint")
         thanks.setWordWrap(True)
         cv_thanks.addWidget(thanks)
@@ -1979,30 +2252,47 @@ class SettingsWindow(QWidget):
 
     def _copy_sysinfo(self):
         from PySide6 import __version__ as pyside_ver
+
         QApplication.instance().clipboard().setText(
             f"ScreenTale {APP_VERSION}\n"
             f"Python: {os.sys.version.split()[0]}\n"
-            f"PySide6: {pyside_ver}\nQt: {qVersion()}")
+            f"PySide6: {pyside_ver}\nQt: {qVersion()}"
+        )
         self.toast.show_toast("Скопировано в буфер обмена")
 
-# ---------------- реакция на settings.changed ----------------
+    # ---------------- реакция на settings.changed ----------------
     def _sync_from_settings(self):
         self.theme_seg.set_value(self.settings.get("theme", "dark"))
         self._on_setting_changed("font_size", self.settings.get("font_size"))
-        self._on_setting_changed("frame_opacity", self.settings.get("frame_opacity", 0.78))
+        self._on_setting_changed(
+            "frame_opacity", self.settings.get("frame_opacity", 0.78)
+        )
         self._on_setting_changed("text_opacity", self.settings.get("text_opacity", 1.0))
-        self._on_setting_changed("adaptive_opacity", self.settings.get("adaptive_opacity", False))
+        self._on_setting_changed(
+            "adaptive_opacity", self.settings.get("adaptive_opacity", False)
+        )
         self._on_setting_changed("auto_copy", self.settings.get("auto_copy"))
         self._on_setting_changed("translator", self.settings.get("translator"))
         self._on_setting_changed("hotkeys", self.settings.get("hotkeys"))
         self._on_setting_changed("verbose_log", self.settings.get("verbose_log"))
-        self._on_setting_changed("auto_delay_ms", self.settings.get("auto_delay_ms", 800))
-        self._on_setting_changed("streamer_mode", self.settings.get("streamer_mode", False))
+        self._on_setting_changed(
+            "auto_delay_ms", self.settings.get("auto_delay_ms", 800)
+        )
+        self._on_setting_changed(
+            "streamer_mode", self.settings.get("streamer_mode", False)
+        )
+        self._on_setting_changed(
+            "inplace_mouse_actions", self.settings.get("inplace_mouse_actions", True)
+        )
         is_gpu = bool(self.settings.get("gpu"))
         self.gpu_toggle.blockSignals(True)
         self.gpu_toggle.setChecked(is_gpu)
         self.gpu_toggle.blockSignals(False)
-        gpu_txt = t("ui.trans.gpu_active", "GPU: ускорение активно") if is_gpu else t("ui.trans.gpu_cpu_mode", "CPU: стандартный режим")
+        gpu_txt = (
+            t("ui.trans.gpu_active", "GPU: ускорение активно")
+            if is_gpu
+            else t("ui.trans.gpu_cpu_mode", "CPU: стандартный режим")
+        )
         self.gpu_pill.set_state(
             "ok" if is_gpu else "off",
             gpu_txt,
@@ -2013,7 +2303,9 @@ class SettingsWindow(QWidget):
         # работа: перерисовка OCR-хинта и проверка предупреждения о языке.
         current_ocr = self.settings.get("ocr_engine", "windows")
         self._on_setting_changed("ocr_engine", current_ocr)
-        self._on_setting_changed("ocr_direction", self.settings.get("ocr_direction", "horizontal"))
+        self._on_setting_changed(
+            "ocr_direction", self.settings.get("ocr_direction", "horizontal")
+        )
         self.dir_row.setVisible(current_ocr == "rapidocr")
         self._on_setting_changed("src_lang", self.settings.get("src_lang", "en"))
         self._on_setting_changed("dst_lang", self.settings.get("dst_lang", "ru"))
@@ -2063,14 +2355,14 @@ class SettingsWindow(QWidget):
         elif key == "language_pair":
             src, dst = value
             self._update_ocr_lang_warning()
-            
+
             # Обновляем комбобокс исходящего языка
             idx_src = self.combo_src_lang.findData(src)
             if idx_src >= 0:
                 self.combo_src_lang.blockSignals(True)
                 self.combo_src_lang.setCurrentIndex(idx_src)
                 self.combo_src_lang.blockSignals(False)
-                
+
             # Обновляем комбобокс целевого языка
             idx_dst = self.combo_dst_lang.findData(dst)
             if idx_dst >= 0:
@@ -2109,6 +2401,10 @@ class SettingsWindow(QWidget):
             self.streamer_toggle.blockSignals(True)
             self.streamer_toggle.setChecked(bool(value))
             self.streamer_toggle.blockSignals(False)
+        elif key == "inplace_mouse_actions":
+            self.inplace_mouse_toggle.blockSignals(True)
+            self.inplace_mouse_toggle.setChecked(bool(value))
+            self.inplace_mouse_toggle.blockSignals(False)
         elif key == "overlay_mode":
             self.mode_seg.set_value(value)
 
@@ -2131,14 +2427,18 @@ class SettingsWindow(QWidget):
         icon_provider = QFileIconProvider()
 
         # 1. Сброс привязки
-        act_reset = menu.addAction(t("sidebar.pin_reset", "Работать по всему экрану (Сброс)"))
+        act_reset = menu.addAction(
+            t("sidebar.pin_reset", "Работать по всему экрану (Сброс)")
+        )
         act_reset.triggered.connect(lambda: self._select_game_target(None))
         menu.addSeparator()
 
         menu.addSection(t("sidebar.running_games", "Запущенные игры и окна:"))
 
         if not windows:
-            act_empty = menu.addAction(t("sidebar.no_windows", "  (Нет доступных окон)"))
+            act_empty = menu.addAction(
+                t("sidebar.no_windows", "  (Нет доступных окон)")
+            )
             act_empty.setEnabled(False)
         else:
             for w in windows:
@@ -2152,7 +2452,9 @@ class SettingsWindow(QWidget):
                     icon = QIcon()  # Если иконки нет, будет просто пустое место
 
                 act = menu.addAction(icon, label)
-                act.triggered.connect(lambda _=False, win=w: self._select_game_target(win))
+                act.triggered.connect(
+                    lambda _=False, win=w: self._select_game_target(win)
+                )
 
         pos = self.btn_game_profile.mapToGlobal(QPoint(0, 0))
         menu.exec(pos + QPoint(0, -menu.sizeHint().height() - 4))
@@ -2164,8 +2466,10 @@ class SettingsWindow(QWidget):
         cur_lang = self.settings.get("ui_lang", "auto")
 
         # 1. Автоматический системный язык
-        is_auto = (cur_lang == "auto")
-        act_auto = menu.addAction(f"{'✓ ' if is_auto else '   '}Авто (Системный) / Auto")
+        is_auto = cur_lang == "auto"
+        act_auto = menu.addAction(
+            f"{'✓ ' if is_auto else '   '}Авто (Системный) / Auto"
+        )
         act_auto.triggered.connect(lambda: self._select_ui_lang("auto"))
         menu.addSeparator()
 
@@ -2173,7 +2477,7 @@ class SettingsWindow(QWidget):
 
         # 2. Список найденных языков из locales/
         for code, name in available_langs:
-            is_active = (cur_lang == code)
+            is_active = cur_lang == code
             prefix = "✓ " if is_active else "   "
             act = menu.addAction(f"{prefix}{name}")
             if is_active:
@@ -2204,8 +2508,10 @@ class SettingsWindow(QWidget):
             self.btn_game_profile.setText(t("sidebar.pin_game", "Привязать к игре ▾"))
 
         self.toast.show_toast(
-            "Language changed! Restart the app for full translation." if effective_code == "en" else "Язык интерфейса изменён! Для полного применения перезапустите программу.",
-            ms=3500
+            "Language changed! Restart the app for full translation."
+            if effective_code == "en"
+            else "Язык интерфейса изменён! Для полного применения перезапустите программу.",
+            ms=3500,
         )
 
     def _update_ui_lang_button_text(self):
@@ -2222,7 +2528,9 @@ class SettingsWindow(QWidget):
         """Сохраняет выбранную игру и уведомляет контроллер."""
         if win:
             self.btn_game_profile.setText(f"🟢 {win.exe_name[:12]} ▾")
-            self.btn_game_profile.setToolTip(f"{t('toast.pinned_to', 'Привязано к окну:')}\n{win.title} ({win.exe_name})")
+            self.btn_game_profile.setToolTip(
+                f"{t('toast.pinned_to', 'Привязано к окну:')}\n{win.title} ({win.exe_name})"
+            )
             self.btn_game_profile.set_pinned(True)
             self.btn_game_profile.setStyleSheet("""
                 QPushButton {
@@ -2242,15 +2550,26 @@ class SettingsWindow(QWidget):
             # (DEFAULTS их не объявляет, _load их не читает). Теперь контроллер
             # ловит window_pinned и сам обновляет self._pinned_hwnd/exe.
             self.settings.changed.emit("window_pinned", win)
-            self.toast.show_toast(t("toast.pinned_to", "Привязано к окну: {exe}").replace("{exe}", win.exe_name))
+            self.toast.show_toast(
+                t("toast.pinned_to", "Привязано к окну: {exe}").replace(
+                    "{exe}", win.exe_name
+                )
+            )
         else:
             self.btn_game_profile.setText(t("sidebar.pin_game", "Привязать к игре ▾"))
-            self.btn_game_profile.setToolTip(t("sidebar.pin_game_tip", "Привязать оверлей к окну игры (авто-скрытие при Alt+Tab)"))
+            self.btn_game_profile.setToolTip(
+                t(
+                    "sidebar.pin_game_tip",
+                    "Привязать оверлей к окну игры (авто-скрытие при Alt+Tab)",
+                )
+            )
             self.btn_game_profile.setStyleSheet("")
             self.btn_game_profile.set_pinned(False)
-            
+
             self.settings.changed.emit("window_pinned", None)
-            self.toast.show_toast(t("toast.pin_reset", "Привязка сброшена (режим всего экрана)"))
+            self.toast.show_toast(
+                t("toast.pin_reset", "Привязка сброшена (режим всего экрана)")
+            )
 
     def _handle_exit(self):
         # force_save() — синхронная запись на диск. save() взводит debounced-
